@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"net"
+	"os"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -327,5 +328,83 @@ func TestInboundBudgetKeepsIdleStreamOpen(t *testing.T) {
 		remote.Close()
 		<-done
 		require.False(t, s.reset.Load())
+	})
+}
+
+func TestInboundIdleTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n, r := newInboundNet(1, WithInboundIdleTimeout(30*time.Second))
+		s, remote, done := openStream(n)
+		defer remote.Close()
+
+		time.Sleep(29 * time.Second)
+		synctest.Wait()
+		require.False(t, s.reset.Load())
+
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		require.True(t, s.reset.Load(), "an idle stream must be reset after the timeout")
+		<-done
+		require.ErrorIs(t, <-r.errs, os.ErrDeadlineExceeded)
+	})
+}
+
+func TestInboundIdleTimeoutActiveStream(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n, r := newInboundNet(1, WithInboundIdleTimeout(30*time.Second))
+		s, remote, done := openStream(n)
+
+		// Five messages 20s apart: longer than the timeout in total, never
+		// idle for the whole timeout.
+		for range 5 {
+			time.Sleep(20 * time.Second)
+			send(remote, wantMessage(t, 1))
+			<-r.messages
+		}
+		require.False(t, s.reset.Load())
+
+		remote.Close()
+		<-done
+		require.False(t, s.reset.Load())
+	})
+}
+
+func TestInboundIdleTimeoutStalledBody(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n, r := newInboundNet(1, WithInboundIdleTimeout(time.Hour))
+		s, remote, done := openStream(n)
+		defer remote.Close()
+
+		// The body deadline replaces the idle one once a length is declared.
+		const size = 500
+		send(remote, binary.AppendUvarint(nil, size))
+
+		time.Sleep(sendTimeout(size) + time.Second)
+		synctest.Wait()
+		require.True(t, s.reset.Load(), "a stalled body must be reset at its own deadline")
+		<-done
+		require.Error(t, <-r.errs)
+	})
+}
+
+func TestInboundNoTimeoutByDefault(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n, r := newInboundNet(1)
+		s, remote, done := openStream(n)
+
+		time.Sleep(time.Hour)
+		synctest.Wait()
+		require.False(t, s.reset.Load())
+
+		// A declared body without a deadline waits as long as the peer does.
+		send(remote, binary.AppendUvarint(nil, 500))
+		time.Sleep(time.Hour)
+		synctest.Wait()
+		require.False(t, s.reset.Load())
+
+		remote.Close()
+		<-done
+		require.False(t, s.reset.Load())
+		require.Empty(t, r.messages)
 	})
 }

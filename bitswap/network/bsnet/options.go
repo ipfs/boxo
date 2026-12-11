@@ -1,6 +1,8 @@
 package bsnet
 
 import (
+	"time"
+
 	"github.com/ipfs/boxo/bitswap/network"
 	"github.com/libp2p/go-libp2p/core/protocol"
 )
@@ -36,6 +38,7 @@ type Settings struct {
 	maxMessageSize     int
 	maxMessageElements int
 	inboundBudget      int64
+	inboundIdleTimeout time.Duration
 }
 
 func Prefix(prefix protocol.ID) NetOpt {
@@ -91,5 +94,15 @@ func WithMaxMessageElements(n int) NetOpt {
 func WithInboundBudget(n int64) NetOpt {
 	return func(settings *Settings) {
 		settings.inboundBudget = n
+	}
+}
+
+// WithInboundIdleTimeout resets an inbound stream when the peer starts no new
+// message within d. While a message is read, its body has a deadline of its
+// own based on its size. Zero or a negative value means no timeout, which is
+// the default.
+func WithInboundIdleTimeout(d time.Duration) NetOpt {
+	return func(settings *Settings) {
+		settings.inboundIdleTimeout = d
 	}
 }

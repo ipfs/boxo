@@ -49,6 +49,7 @@ func NewFromIpfsHost(host host.Host, opts ...NetOpt) iface.BitSwapNetwork {
 
 		maxMessageSize:     network.MessageSizeMax,
 		maxMessageElements: s.maxMessageElements,
+		inboundIdleTimeout: max(s.inboundIdleTimeout, 0),
 
 		metrics: newMetrics(),
 	}
@@ -98,6 +99,7 @@ type impl struct {
 	maxMessageElements int
 	inboundBudget      *semaphore.Weighted
 	inboundBudgetSize  int64
+	inboundIdleTimeout time.Duration
 
 	metrics *metrics
 }
@@ -534,7 +536,10 @@ func (bsnet *impl) handleNewStream(s network.Stream) {
 // receiveMessage reads one message from the stream and hands it to the
 // receivers.
 func (bsnet *impl) receiveMessage(s network.Stream, reader msgio.Reader) error {
-	if bsnet.inboundBudget != nil {
+	switch {
+	case bsnet.inboundIdleTimeout > 0:
+		setReadDeadline(s, time.Now().Add(bsnet.inboundIdleTimeout))
+	case bsnet.inboundBudget != nil:
 		// Clear the deadline of the previous message: waiting for the next
 		// one has no deadline.
 		setReadDeadline(s, time.Time{})
@@ -559,7 +564,7 @@ func (bsnet *impl) receiveMessage(s network.Stream, reader msgio.Reader) error {
 		}
 		defer bsnet.inboundBudget.Release(weight)
 	}
-	if bsnet.inboundBudget != nil {
+	if bsnet.inboundBudget != nil || bsnet.inboundIdleTimeout > 0 {
 		setReadDeadline(s, time.Now().Add(timeout))
 	}
 
