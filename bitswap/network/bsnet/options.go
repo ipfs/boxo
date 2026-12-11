@@ -12,6 +12,20 @@ import (
 // shorter digests fit more.
 const DefaultMaxMessageElements = 1 << 16
 
+// DefaultInboundBudget is the inbound budget, in wire bytes, that boxo
+// recommends for [WithInboundBudget]. It is not applied unless a caller passes
+// it.
+const DefaultInboundBudget = 64 << 20
+
+// InboundMemoryFactor is the measured upper bound of bytes allocated while
+// decoding one inbound message, per wire byte, with no element limit. Divide a
+// memory target by it to get a wire budget for [WithInboundBudget]. It is a
+// measurement, not a guarantee: the bytes allocated by
+// [github.com/ipfs/boxo/bitswap/message.FromNet] for a message of the maximum
+// size made of the smallest wantlist entries, as reported by
+// runtime.MemStats.TotalAlloc, divided by the message size.
+const InboundMemoryFactor = 12
+
 type NetOpt func(*Settings)
 
 type Settings struct {
@@ -21,6 +35,7 @@ type Settings struct {
 
 	maxMessageSize     int
 	maxMessageElements int
+	inboundBudget      int64
 }
 
 func Prefix(prefix protocol.ID) NetOpt {
@@ -63,5 +78,18 @@ func WithMaxMessageSize(n int) NetOpt {
 func WithMaxMessageElements(n int) NetOpt {
 	return func(settings *Settings) {
 		settings.maxMessageElements = n
+	}
+}
+
+// WithInboundBudget sets how many wire bytes of inbound messages may be read
+// and processed at once, across all streams. A message waits until enough of
+// the budget is free, and its stream is reset if it waits too long. A message
+// larger than the budget takes all of it and is processed alone. Zero or a
+// negative value means no budget, which is the default. [DefaultInboundBudget]
+// is the recommended value, and [InboundMemoryFactor] converts a memory target
+// into a budget.
+func WithInboundBudget(n int64) NetOpt {
+	return func(settings *Settings) {
+		settings.inboundBudget = n
 	}
 }

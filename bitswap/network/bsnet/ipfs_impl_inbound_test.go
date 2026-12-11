@@ -182,3 +182,150 @@ func TestInboundMessageElementsUnlimitedByDefault(t *testing.T) {
 		require.False(t, s.reset.Load())
 	})
 }
+
+func TestInboundBudgetWaits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n, r := newInboundNet(0, WithInboundBudget(1000))
+		_, remoteA, doneA := openStream(n)
+		_, remoteB, doneB := openStream(n)
+
+		send(remoteA, blockMessage(t, 600))
+		synctest.Wait()
+		require.EqualValues(t, 1, r.received.Load())
+
+		// A is still being processed, so B does not fit in the budget.
+		send(remoteB, blockMessage(t, 600))
+		synctest.Wait()
+		require.EqualValues(t, 1, r.received.Load(), "second message must wait for the budget")
+
+		<-r.messages
+		synctest.Wait()
+		require.EqualValues(t, 2, r.received.Load(), "second message must pass once the budget is free")
+		<-r.messages
+
+		remoteA.Close()
+		remoteB.Close()
+		<-doneA
+		<-doneB
+	})
+}
+
+func TestInboundBudgetLargeMessageAlone(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n, r := newInboundNet(0, WithInboundBudget(100))
+		s, remote, done := openStream(n)
+
+		send(remote, blockMessage(t, 600))
+		synctest.Wait()
+		require.EqualValues(t, 1, r.received.Load(), "a message larger than the budget must still pass")
+		require.False(t, n.inboundBudget.TryAcquire(1), "a message larger than the budget must take all of it")
+		<-r.messages
+
+		remote.Close()
+		<-done
+		require.False(t, s.reset.Load())
+	})
+}
+
+func TestInboundBudgetEmptyMessage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n, r := newInboundNet(0, WithInboundBudget(100))
+		_, remoteA, doneA := openStream(n)
+		_, remoteB, doneB := openStream(n)
+		_, remoteC, doneC := openStream(n)
+
+		// A holds the whole budget and B queues behind it.
+		send(remoteA, blockMessage(t, 200))
+		synctest.Wait()
+		send(remoteB, blockMessage(t, 200))
+		synctest.Wait()
+		require.EqualValues(t, 1, r.received.Load())
+
+		// An empty message takes no budget, so it does not queue behind B.
+		send(remoteC, []byte{0})
+		synctest.Wait()
+		require.EqualValues(t, 2, r.received.Load())
+
+		for range 3 {
+			<-r.messages
+		}
+		remoteA.Close()
+		remoteB.Close()
+		remoteC.Close()
+		<-doneA
+		<-doneB
+		<-doneC
+	})
+}
+
+func TestInboundBudgetWaitTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n, r := newInboundNet(0, WithInboundBudget(1000))
+		_, remoteA, doneA := openStream(n)
+		sB, remoteB, doneB := openStream(n)
+
+		send(remoteA, blockMessage(t, 600))
+		synctest.Wait()
+		frame := blockMessage(t, 600)
+		send(remoteB, frame)
+
+		time.Sleep(sendTimeout(frameLen(frame)) - time.Second)
+		require.False(t, sB.reset.Load(), "stream must wait for the budget, not be reset")
+
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		require.True(t, sB.reset.Load(), "stream must be reset when the wait times out")
+		<-doneB
+		require.ErrorIs(t, <-r.errs, context.DeadlineExceeded)
+		require.EqualValues(t, 1, r.received.Load())
+
+		<-r.messages
+		remoteA.Close()
+		remoteB.Close()
+		<-doneA
+	})
+}
+
+func TestInboundBudgetStalledSender(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n, r := newInboundNet(1, WithInboundBudget(1000))
+		s, remote, done := openStream(n)
+		defer remote.Close()
+
+		// Declare a message and never send its body.
+		const size = 500
+		send(remote, binary.AppendUvarint(nil, size))
+
+		time.Sleep(sendTimeout(size) - time.Second)
+		require.False(t, s.reset.Load())
+		require.False(t, n.inboundBudget.TryAcquire(1000), "the declared message must hold the budget")
+
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		require.True(t, s.reset.Load(), "a stalled sender must be reset at the deadline")
+		<-done
+		require.Error(t, <-r.errs)
+		require.True(t, n.inboundBudget.TryAcquire(1000), "the budget must be free after the reset")
+	})
+}
+
+func TestInboundBudgetKeepsIdleStreamOpen(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n, r := newInboundNet(1, WithInboundBudget(1000))
+		s, remote, done := openStream(n)
+
+		send(remote, wantMessage(t, 1))
+		<-r.messages
+
+		// The deadline set for a message must not outlive it.
+		time.Sleep(time.Hour)
+		require.False(t, s.reset.Load())
+
+		send(remote, wantMessage(t, 1))
+		<-r.messages
+
+		remote.Close()
+		<-done
+		require.False(t, s.reset.Load())
+	})
+}

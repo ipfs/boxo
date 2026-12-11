@@ -20,6 +20,7 @@ import (
 	"github.com/libp2p/go-msgio"
 	ma "github.com/multiformats/go-multiaddr"
 	"github.com/multiformats/go-multistream"
+	"golang.org/x/sync/semaphore"
 )
 
 var log = logging.Logger("bitswap/bsnet")
@@ -53,6 +54,10 @@ func NewFromIpfsHost(host host.Host, opts ...NetOpt) iface.BitSwapNetwork {
 	}
 	if s.maxMessageSize > 0 {
 		bitswapNetwork.maxMessageSize = s.maxMessageSize
+	}
+	if s.inboundBudget > 0 {
+		bitswapNetwork.inboundBudget = semaphore.NewWeighted(s.inboundBudget)
+		bitswapNetwork.inboundBudgetSize = s.inboundBudget
 	}
 
 	return &bitswapNetwork
@@ -91,6 +96,8 @@ type impl struct {
 
 	maxMessageSize     int
 	maxMessageElements int
+	inboundBudget      *semaphore.Weighted
+	inboundBudgetSize  int64
 
 	metrics *metrics
 }
@@ -527,12 +534,33 @@ func (bsnet *impl) handleNewStream(s network.Stream) {
 // receiveMessage reads one message from the stream and hands it to the
 // receivers.
 func (bsnet *impl) receiveMessage(s network.Stream, reader msgio.Reader) error {
+	if bsnet.inboundBudget != nil {
+		// Clear the deadline of the previous message: waiting for the next
+		// one has no deadline.
+		setReadDeadline(s, time.Time{})
+	}
+
 	size, err := reader.NextMsgLen()
 	if err != nil {
 		return err
 	}
 	if size > bsnet.maxMessageSize {
 		return fmt.Errorf("inbound message of %d bytes: %w", size, msgio.ErrMsgTooLarge)
+	}
+
+	timeout := sendTimeout(size)
+	if bsnet.inboundBudget != nil && size > 0 {
+		weight := min(int64(size), bsnet.inboundBudgetSize)
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		err := bsnet.inboundBudget.Acquire(ctx, weight)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("waiting for inbound budget: %w", err)
+		}
+		defer bsnet.inboundBudget.Release(weight)
+	}
+	if bsnet.inboundBudget != nil {
+		setReadDeadline(s, time.Now().Add(timeout))
 	}
 
 	received, size, err := bsmsg.FromMsgReaderWithLimit(reader, bsnet.maxMessageElements)
@@ -550,6 +578,12 @@ func (bsnet *impl) receiveMessage(s network.Stream, reader msgio.Reader) error {
 		v.ReceiveMessage(ctx, p, received)
 	}
 	return nil
+}
+
+func setReadDeadline(s network.Stream, t time.Time) {
+	if err := s.SetReadDeadline(t); err != nil {
+		log.Debugf("error setting read deadline on stream from %s: %s", s.Conn().RemotePeer(), err)
+	}
 }
 
 func (bsnet *impl) TagPeer(p peer.ID, tag string, w int) {
