@@ -50,6 +50,7 @@ func NewFromIpfsHost(host host.Host, opts ...NetOpt) iface.BitSwapNetwork {
 		maxMessageSize:     network.MessageSizeMax,
 		maxMessageElements: s.maxMessageElements,
 		inboundIdleTimeout: max(s.inboundIdleTimeout, 0),
+		inboundReserve:     s.inboundReserve,
 
 		metrics: newMetrics(),
 	}
@@ -100,6 +101,7 @@ type impl struct {
 	inboundBudget      *semaphore.Weighted
 	inboundBudgetSize  int64
 	inboundIdleTimeout time.Duration
+	inboundReserve     InboundReserveFunc
 
 	metrics *metrics
 }
@@ -554,15 +556,12 @@ func (bsnet *impl) receiveMessage(s network.Stream, reader msgio.Reader) error {
 	}
 
 	timeout := sendTimeout(size)
-	if bsnet.inboundBudget != nil && size > 0 {
-		weight := min(int64(size), bsnet.inboundBudgetSize)
-		ctx, cancel := context.WithTimeout(context.Background(), timeout)
-		err := bsnet.inboundBudget.Acquire(ctx, weight)
-		cancel()
+	if bsnet.inboundBudget != nil || bsnet.inboundReserve != nil {
+		release, err := bsnet.admit(size, timeout)
 		if err != nil {
-			return fmt.Errorf("waiting for inbound budget: %w", err)
+			return err
 		}
-		defer bsnet.inboundBudget.Release(weight)
+		defer release()
 	}
 	if bsnet.inboundBudget != nil || bsnet.inboundIdleTimeout > 0 {
 		setReadDeadline(s, time.Now().Add(timeout))
@@ -583,6 +582,41 @@ func (bsnet *impl) receiveMessage(s network.Stream, reader msgio.Reader) error {
 		v.ReceiveMessage(ctx, p, received)
 	}
 	return nil
+}
+
+// admit takes the share of the inbound budget for a message of the given size
+// and calls the reserve hook. The returned function releases both.
+func (bsnet *impl) admit(size int, timeout time.Duration) (func(), error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	var weight int64
+	if bsnet.inboundBudget != nil && size > 0 {
+		weight = min(int64(size), bsnet.inboundBudgetSize)
+		if err := bsnet.inboundBudget.Acquire(ctx, weight); err != nil {
+			return nil, fmt.Errorf("waiting for inbound budget: %w", err)
+		}
+	}
+	releaseBudget := func() {
+		if weight > 0 {
+			bsnet.inboundBudget.Release(weight)
+		}
+	}
+	if bsnet.inboundReserve == nil {
+		return releaseBudget, nil
+	}
+
+	releaseReserve, err := bsnet.inboundReserve(ctx, size)
+	if err != nil {
+		releaseBudget()
+		return nil, fmt.Errorf("reserving inbound message: %w", err)
+	}
+	return func() {
+		if releaseReserve != nil {
+			releaseReserve()
+		}
+		releaseBudget()
+	}, nil
 }
 
 func setReadDeadline(s network.Stream, t time.Time) {

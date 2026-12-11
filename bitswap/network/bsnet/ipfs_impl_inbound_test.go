@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"net"
 	"os"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -406,5 +409,100 @@ func TestInboundNoTimeoutByDefault(t *testing.T) {
 		<-done
 		require.False(t, s.reset.Load())
 		require.Empty(t, r.messages)
+	})
+}
+
+// reserveRecorder is an InboundReserveFunc that records its calls.
+type reserveRecorder struct {
+	mu       sync.Mutex
+	sizes    []int
+	released int
+	err      error
+}
+
+func (r *reserveRecorder) reserve(_ context.Context, size int) (func(), error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.sizes = append(r.sizes, size)
+	if r.err != nil {
+		return nil, r.err
+	}
+	return func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.released++
+	}, nil
+}
+
+func (r *reserveRecorder) state() ([]int, int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.sizes), r.released
+}
+
+func TestInboundReserve(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var rec reserveRecorder
+		n, r := newInboundNet(0, WithInboundReserve(rec.reserve))
+		s, remote, done := openStream(n)
+
+		first, second := wantMessage(t, 1), wantMessage(t, 3)
+		send(remote, first)
+		synctest.Wait()
+		sizes, released := rec.state()
+		require.Equal(t, []int{frameLen(first)}, sizes)
+		require.Zero(t, released, "the reservation must be held while the message is processed")
+
+		<-r.messages
+		synctest.Wait()
+		_, released = rec.state()
+		require.Equal(t, 1, released)
+
+		send(remote, second)
+		<-r.messages
+		remote.Close()
+		<-done
+		require.False(t, s.reset.Load())
+
+		sizes, released = rec.state()
+		require.Equal(t, []int{frameLen(first), frameLen(second)}, sizes)
+		require.Equal(t, 2, released)
+	})
+}
+
+func TestInboundReserveReleasedOnDecodeError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var rec reserveRecorder
+		n, r := newInboundNet(1, WithInboundReserve(rec.reserve))
+		s, remote, done := openStream(n)
+		defer remote.Close()
+
+		garbage := bytes.Repeat([]byte{0xff}, 10)
+		send(remote, append(binary.AppendUvarint(nil, uint64(len(garbage))), garbage...))
+		<-done
+
+		require.True(t, s.reset.Load())
+		require.Error(t, <-r.errs)
+		sizes, released := rec.state()
+		require.Equal(t, []int{len(garbage)}, sizes)
+		require.Equal(t, 1, released)
+	})
+}
+
+func TestInboundReserveError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		errRefused := errors.New("refused")
+		rec := reserveRecorder{err: errRefused}
+		n, r := newInboundNet(1, WithInboundBudget(1000), WithInboundReserve(rec.reserve))
+		s, remote, done := openStream(n)
+		defer remote.Close()
+
+		send(remote, wantMessage(t, 1))
+		<-done
+
+		require.True(t, s.reset.Load(), "a refused message must reset the stream")
+		require.ErrorIs(t, <-r.errs, errRefused)
+		require.Zero(t, r.received.Load())
+		require.True(t, n.inboundBudget.TryAcquire(1000), "the budget must be free after a refusal")
 	})
 }

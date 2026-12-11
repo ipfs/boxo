@@ -1,6 +1,7 @@
 package bsnet
 
 import (
+	"context"
 	"time"
 
 	"github.com/ipfs/boxo/bitswap/network"
@@ -39,6 +40,7 @@ type Settings struct {
 	maxMessageElements int
 	inboundBudget      int64
 	inboundIdleTimeout time.Duration
+	inboundReserve     InboundReserveFunc
 }
 
 func Prefix(prefix protocol.ID) NetOpt {
@@ -104,5 +106,23 @@ func WithInboundBudget(n int64) NetOpt {
 func WithInboundIdleTimeout(d time.Duration) NetOpt {
 	return func(settings *Settings) {
 		settings.inboundIdleTimeout = d
+	}
+}
+
+// InboundReserveFunc is called for every inbound message the network admits,
+// with the size the peer declared, before the message is read. It lets an
+// application account for the memory the message will use. ctx ends at the
+// deadline for admitting the message, so the function may wait for resources
+// until then; ctx is not valid after the function returns. An error resets the
+// stream. Otherwise release, if not nil, is called once after the receivers
+// have processed the message or after reading or decoding it failed.
+type InboundReserveFunc func(ctx context.Context, size int) (release func(), err error)
+
+// WithInboundReserve sets a function called for every admitted inbound
+// message. When [WithInboundBudget] is also set, the function is called after
+// the message has taken its share of the budget. The default is nil.
+func WithInboundReserve(f InboundReserveFunc) NetOpt {
+	return func(settings *Settings) {
+		settings.inboundReserve = f
 	}
 }
