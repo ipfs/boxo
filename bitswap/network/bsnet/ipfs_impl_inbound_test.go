@@ -151,3 +151,34 @@ func TestInboundMessageSizeDefault(t *testing.T) {
 		require.False(t, s.reset.Load())
 	})
 }
+
+func TestInboundMessageElementLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n, r := newInboundNet(1, WithMaxMessageElements(2))
+		s, remote, done := openStream(n)
+		defer remote.Close()
+
+		send(remote, wantMessage(t, 2))
+		require.Len(t, (<-r.messages).Wantlist(), 2)
+
+		send(remote, wantMessage(t, 3))
+		<-done
+		require.True(t, s.reset.Load(), "stream over the element limit must be reset")
+		require.ErrorIs(t, <-r.errs, bsmsg.ErrTooManyElements)
+		require.Empty(t, r.messages)
+	})
+}
+
+func TestInboundMessageElementsUnlimitedByDefault(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n, r := newInboundNet(1)
+		s, remote, done := openStream(n)
+
+		send(remote, wantMessage(t, DefaultMaxMessageElements+1))
+		require.Len(t, (<-r.messages).Wantlist(), DefaultMaxMessageElements+1)
+
+		remote.Close()
+		<-done
+		require.False(t, s.reset.Load())
+	})
+}

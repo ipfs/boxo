@@ -3,6 +3,7 @@ package message
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 
@@ -162,7 +163,21 @@ func (m *impl) Reset(full bool) {
 
 var errCidMissing = errors.New("missing cid")
 
-func newMessageFromProto(pbm *pb.Message) (BitSwapMessage, error) {
+// ErrTooManyElements is returned when a message holds more wantlist entries,
+// blocks and block presences than the decoder allows.
+var ErrTooManyElements = errors.New("too many elements in bitswap message")
+
+// newMessageFromProto builds a message from pbm. A maxElements above zero
+// rejects a message with more wantlist entries, blocks and block presences in
+// total.
+func newMessageFromProto(pbm *pb.Message, maxElements int) (BitSwapMessage, error) {
+	if maxElements > 0 {
+		n := len(pbm.GetWantlist().GetEntries()) + len(pbm.GetBlocks()) + len(pbm.GetPayload()) + len(pbm.GetBlockPresences())
+		if n > maxElements {
+			return nil, fmt.Errorf("%w: %d over the limit of %d", ErrTooManyElements, n, maxElements)
+		}
+	}
+
 	m := New(pbm.Wantlist != nil && pbm.Wantlist.Full)
 
 	if pbm.Wantlist != nil {
@@ -388,6 +403,14 @@ func FromNet(r io.Reader) (BitSwapMessage, int, error) {
 
 // FromPBReader generates a new Bitswap message from a protobuf reader.
 func FromMsgReader(r msgio.Reader) (BitSwapMessage, int, error) {
+	return FromMsgReaderWithLimit(r, 0)
+}
+
+// FromMsgReaderWithLimit is like [FromMsgReader], but returns
+// [ErrTooManyElements] when the message holds more than maxElements wantlist
+// entries, blocks and block presences in total. Zero or a negative value means
+// no limit.
+func FromMsgReaderWithLimit(r msgio.Reader, maxElements int) (BitSwapMessage, int, error) {
 	msg, err := r.ReadMsg()
 	if err != nil {
 		return nil, 0, err
@@ -400,7 +423,7 @@ func FromMsgReader(r msgio.Reader) (BitSwapMessage, int, error) {
 		return nil, 0, err
 	}
 
-	m, err := newMessageFromProto(pb)
+	m, err := newMessageFromProto(pb, maxElements)
 	if err != nil {
 		return nil, 0, err
 	}

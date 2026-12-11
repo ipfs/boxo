@@ -5,6 +5,13 @@ import (
 	"github.com/libp2p/go-libp2p/core/protocol"
 )
 
+// DefaultMaxMessageElements is the element limit boxo recommends for
+// [WithMaxMessageElements]. It is not applied unless a caller passes it. It is
+// above what boxo senders produce for CIDs with 32-byte digests: senders split
+// messages at 2 MiB, which fits about 55,000 such cancel entries. CIDs with
+// shorter digests fit more.
+const DefaultMaxMessageElements = 1 << 16
+
 type NetOpt func(*Settings)
 
 type Settings struct {
@@ -12,7 +19,8 @@ type Settings struct {
 	SupportedProtocols []protocol.ID
 	connEvtMgr         *network.ConnectEventManager
 
-	maxMessageSize int
+	maxMessageSize     int
+	maxMessageElements int
 }
 
 func Prefix(prefix protocol.ID) NetOpt {
@@ -44,5 +52,16 @@ func WithConnectEventManager(evm *network.ConnectEventManager) NetOpt {
 func WithMaxMessageSize(n int) NetOpt {
 	return func(settings *Settings) {
 		settings.maxMessageSize = n
+	}
+}
+
+// WithMaxMessageElements sets the largest number of wantlist entries, blocks
+// and block presences, in total, that one inbound message may hold. A peer
+// that sends more has its stream reset. Zero or a negative value means no
+// limit, which is the default. [DefaultMaxMessageElements] is the recommended
+// value.
+func WithMaxMessageElements(n int) NetOpt {
+	return func(settings *Settings) {
+		settings.maxMessageElements = n
 	}
 }

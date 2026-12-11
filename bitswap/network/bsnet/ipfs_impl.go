@@ -46,7 +46,8 @@ func NewFromIpfsHost(host host.Host, opts ...NetOpt) iface.BitSwapNetwork {
 		supportedProtocols: s.SupportedProtocols,
 		connectEvtMgr:      s.connEvtMgr,
 
-		maxMessageSize: network.MessageSizeMax,
+		maxMessageSize:     network.MessageSizeMax,
+		maxMessageElements: s.maxMessageElements,
 
 		metrics: newMetrics(),
 	}
@@ -88,7 +89,8 @@ type impl struct {
 	// inbound messages from the network are forwarded to the receiver
 	receivers []iface.Receiver
 
-	maxMessageSize int
+	maxMessageSize     int
+	maxMessageElements int
 
 	metrics *metrics
 }
@@ -533,7 +535,7 @@ func (bsnet *impl) receiveMessage(s network.Stream, reader msgio.Reader) error {
 		return fmt.Errorf("inbound message of %d bytes: %w", size, msgio.ErrMsgTooLarge)
 	}
 
-	received, size, err := bsmsg.FromMsgReader(reader)
+	received, size, err := bsmsg.FromMsgReaderWithLimit(reader, bsnet.maxMessageElements)
 	if err != nil {
 		return err
 	}

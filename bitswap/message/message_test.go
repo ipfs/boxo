@@ -2,6 +2,7 @@ package message
 
 import (
 	"bytes"
+	"errors"
 	"slices"
 	"testing"
 
@@ -12,6 +13,7 @@ import (
 	cid "github.com/ipfs/go-cid"
 	"github.com/ipfs/go-test/random"
 	"github.com/libp2p/go-libp2p/core/network"
+	msgio "github.com/libp2p/go-msgio"
 	mh "github.com/multiformats/go-multihash"
 	"google.golang.org/protobuf/proto"
 )
@@ -47,7 +49,7 @@ func TestNewMessageFromProto(t *testing.T) {
 	if !wantlistContains(protoMessage.Wantlist, str) {
 		t.Fail()
 	}
-	m, err := newMessageFromProto(protoMessage)
+	m, err := newMessageFromProto(protoMessage, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -363,5 +365,92 @@ func TestBlockSizeLimitFitsInLibp2pMessage(t *testing.T) {
 	}
 	if len(received[0].RawData()) != chunker.BlockSizeLimit {
 		t.Fatalf("expected block of %d bytes, got %d", chunker.BlockSizeLimit, len(received[0].RawData()))
+	}
+}
+
+// elementsMessage returns a V1 frame with two wantlist entries, one block and
+// one block presence.
+func elementsMessage(t *testing.T) []byte {
+	m := New(false)
+	for _, c := range random.Cids(2) {
+		m.AddEntry(c, 1, pb.Message_Wantlist_Have, false)
+	}
+	m.AddBlock(blocks.NewBlock([]byte("block")))
+	m.AddHave(random.Cids(1)[0])
+
+	buf := new(bytes.Buffer)
+	if err := m.ToNetV1(buf); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestFromMsgReaderWithLimit(t *testing.T) {
+	frame := elementsMessage(t)
+	read := func(limit int) (BitSwapMessage, error) {
+		m, _, err := FromMsgReaderWithLimit(msgio.NewVarintReaderSize(bytes.NewReader(frame), network.MessageSizeMax), limit)
+		return m, err
+	}
+
+	m, err := read(4)
+	if err != nil {
+		t.Fatalf("message at the limit: %s", err)
+	}
+	if len(m.Wantlist()) != 2 || len(m.Blocks()) != 1 || len(m.Haves()) != 1 {
+		t.Fatal("message at the limit was not decoded in full")
+	}
+
+	// No element type is over the limit alone, only their sum is.
+	if _, err := read(3); !errors.Is(err, ErrTooManyElements) {
+		t.Fatalf("expected ErrTooManyElements, got %v", err)
+	}
+
+	if _, err := read(0); err != nil {
+		t.Fatalf("zero must mean no limit: %s", err)
+	}
+}
+
+func TestFromMsgReaderWithLimitCountsV0Blocks(t *testing.T) {
+	m := New(false)
+	for _, b := range random.BlocksOfSize(2, 16) {
+		m.AddBlock(b)
+	}
+	buf := new(bytes.Buffer)
+	if err := m.ToNetV0(buf); err != nil {
+		t.Fatal(err)
+	}
+
+	_, _, err := FromMsgReaderWithLimit(msgio.NewVarintReaderSize(buf, network.MessageSizeMax), 1)
+	if !errors.Is(err, ErrTooManyElements) {
+		t.Fatalf("expected ErrTooManyElements, got %v", err)
+	}
+}
+
+func TestFromNetHasNoElementLimit(t *testing.T) {
+	const entries = 1<<16 + 1
+	m := New(false)
+	for _, c := range random.Cids(entries) {
+		m.AddEntry(c, 1, pb.Message_Wantlist_Have, false)
+	}
+	buf := new(bytes.Buffer)
+	if err := m.ToNetV1(buf); err != nil {
+		t.Fatal(err)
+	}
+	frame := buf.Bytes()
+
+	fromNet, _, err := FromNet(bytes.NewReader(frame))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fromNet.Wantlist()) != entries {
+		t.Fatalf("FromNet decoded %d entries, want %d", len(fromNet.Wantlist()), entries)
+	}
+
+	fromReader, _, err := FromMsgReader(msgio.NewVarintReaderSize(bytes.NewReader(frame), network.MessageSizeMax))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fromReader.Wantlist()) != entries {
+		t.Fatalf("FromMsgReader decoded %d entries, want %d", len(fromReader.Wantlist()), entries)
 	}
 }
