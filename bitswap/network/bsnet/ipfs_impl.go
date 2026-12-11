@@ -46,7 +46,12 @@ func NewFromIpfsHost(host host.Host, opts ...NetOpt) iface.BitSwapNetwork {
 		supportedProtocols: s.SupportedProtocols,
 		connectEvtMgr:      s.connEvtMgr,
 
+		maxMessageSize: network.MessageSizeMax,
+
 		metrics: newMetrics(),
+	}
+	if s.maxMessageSize > 0 {
+		bitswapNetwork.maxMessageSize = s.maxMessageSize
 	}
 
 	return &bitswapNetwork
@@ -82,6 +87,8 @@ type impl struct {
 
 	// inbound messages from the network are forwarded to the receiver
 	receivers []iface.Receiver
+
+	maxMessageSize int
 
 	metrics *metrics
 }
@@ -500,10 +507,9 @@ func (bsnet *impl) handleNewStream(s network.Stream) {
 		return
 	}
 
-	reader := msgio.NewVarintReaderSize(s, network.MessageSizeMax)
+	reader := msgio.NewVarintReaderSize(s, bsnet.maxMessageSize)
 	for {
-		received, size, err := bsmsg.FromMsgReader(reader)
-		if err != nil {
+		if err := bsnet.receiveMessage(s, reader); err != nil {
 			if err != io.EOF {
 				_ = s.Reset()
 				for _, v := range bsnet.receivers {
@@ -513,17 +519,35 @@ func (bsnet *impl) handleNewStream(s network.Stream) {
 			}
 			return
 		}
-
-		bsnet.metrics.ResponseSizes.Observe(float64(size))
-		p := s.Conn().RemotePeer()
-		ctx := context.Background()
-		log.Debugf("bitswap net handleNewStream from %s", s.Conn().RemotePeer())
-		bsnet.connectEvtMgr.OnMessage(s.Conn().RemotePeer())
-		atomic.AddUint64(&bsnet.stats.MessagesRecvd, 1)
-		for _, v := range bsnet.receivers {
-			v.ReceiveMessage(ctx, p, received)
-		}
 	}
+}
+
+// receiveMessage reads one message from the stream and hands it to the
+// receivers.
+func (bsnet *impl) receiveMessage(s network.Stream, reader msgio.Reader) error {
+	size, err := reader.NextMsgLen()
+	if err != nil {
+		return err
+	}
+	if size > bsnet.maxMessageSize {
+		return fmt.Errorf("inbound message of %d bytes: %w", size, msgio.ErrMsgTooLarge)
+	}
+
+	received, size, err := bsmsg.FromMsgReader(reader)
+	if err != nil {
+		return err
+	}
+
+	bsnet.metrics.ResponseSizes.Observe(float64(size))
+	p := s.Conn().RemotePeer()
+	ctx := context.Background()
+	log.Debugf("bitswap net handleNewStream from %s", p)
+	bsnet.connectEvtMgr.OnMessage(p)
+	atomic.AddUint64(&bsnet.stats.MessagesRecvd, 1)
+	for _, v := range bsnet.receivers {
+		v.ReceiveMessage(ctx, p, received)
+	}
+	return nil
 }
 
 func (bsnet *impl) TagPeer(p peer.ID, tag string, w int) {

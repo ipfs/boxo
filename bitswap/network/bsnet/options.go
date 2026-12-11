@@ -11,6 +11,8 @@ type Settings struct {
 	ProtocolPrefix     protocol.ID
 	SupportedProtocols []protocol.ID
 	connEvtMgr         *network.ConnectEventManager
+
+	maxMessageSize int
 }
 
 func Prefix(prefix protocol.ID) NetOpt {
@@ -32,5 +34,15 @@ func SupportedProtocols(protos []protocol.ID) NetOpt {
 func WithConnectEventManager(evm *network.ConnectEventManager) NetOpt {
 	return func(settings *Settings) {
 		settings.connEvtMgr = evm
+	}
+}
+
+// WithMaxMessageSize sets the largest inbound message, in bytes. A peer that
+// declares a larger message has its stream reset before the message is read.
+// Zero or a negative value keeps the default, MessageSizeMax from go-libp2p's
+// core/network package.
+func WithMaxMessageSize(n int) NetOpt {
+	return func(settings *Settings) {
+		settings.maxMessageSize = n
 	}
 }
