@@ -16,6 +16,13 @@ The following emojis are used to highlight certain changes:
 
 ### Added
 
+- `bitswap/network`: `bsnet.WithMaxMessageSize` sets the largest inbound message. A peer that declares a larger one has its stream reset before the message is read. The default is unchanged (go-libp2p's `network.MessageSizeMax`).
+- `bitswap/network`: `bsnet.WithInboundBudget` limits how many wire bytes of inbound messages are read and processed at once, across all streams. A message waits for room in the budget and its stream is reset if the wait or the read takes longer than the send timeout for its size. Off by default; `bsnet.DefaultInboundBudget` is the recommended value and `bsnet.InboundMemoryFactor` converts a memory target into a budget.
+- `bitswap/network`: `bsnet.WithMaxMessageElements` resets the stream of a peer that sends a message with more wantlist entries, blocks and block presences in total than the limit. Off by default; `bsnet.DefaultMaxMessageElements` is the recommended value.
+- `bitswap/network`: `bsnet.WithInboundIdleTimeout` resets an inbound stream that starts no new message within the timeout. Off by default.
+- `bitswap/network`: `bsnet.WithInboundReserve` calls an application function for every admitted inbound message with its declared size, so the application can account for it. A refusal resets the stream. Off by default.
+- `bitswap/message`: `FromMsgReaderWithLimit` decodes a message only if its wantlist entries, blocks and block presences stay within a limit, and returns `ErrTooManyElements` otherwise. `FromMsgReader` and `FromNet` are unchanged.
+
 ### Changed
 
 - upgrade to `go-libp2p` [v0.50.0](https://github.com/libp2p/go-libp2p/releases/tag/v0.50.0)
