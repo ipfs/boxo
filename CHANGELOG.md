@@ -24,7 +24,7 @@ The following emojis are used to highlight certain changes:
 
 ### Fixed
 
-- `mfs`: flushing a directory no longer loses changes made by callers that were using something under it at the time. `Directory.Flush` (and so `FlushPath` and `Root.FlushMemFree`) drops the directory's cached entries to free memory; a directory or file that a caller still held was dropped too, the next lookup of its path loaded a second object, and changes made through the first one were lost without an error: a `Mv` or `PutNode` running while another goroutine flushed a parent, or a write through a file descriptor that was open during the flush. Entries that are still referenced now stay the object a lookup returns and keep their changes; entries nobody references are still freed by the garbage collector. [ipfs/kubo#11509](https://github.com/ipfs/kubo/issues/11509), [ipfs/kubo#11494](https://github.com/ipfs/kubo/issues/11494)
+- `mfs`: flushing a directory no longer loses changes made by callers that were using something under it at the time. `Directory.Flush` (and so `FlushPath` and `Root.FlushMemFree`) drops the directory's cached entries to free memory; a directory or file that a caller still held was dropped too, the next lookup of its path loaded a second object, and changes made through the first one were lost without an error: a `Mv` or `PutNode` running while another goroutine flushed a parent, or a write through a file descriptor that was open during the flush. Entries that are still referenced now stay the object a lookup returns and keep their changes; entries nobody references are still freed by the garbage collector. [#1229](https://github.com/ipfs/boxo/pull/1229)
 
 ### Security
 
