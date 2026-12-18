@@ -16,7 +16,7 @@ import (
 
 // limitedMemoryFactor is the bound documented on InboundMemoryFactor for
 // messages decoded with DefaultMaxMessageElements.
-const limitedMemoryFactor = 9
+const limitedMemoryFactor = 16
 
 // emptyElements returns a message of n empty elements of each kind. Empty
 // elements are the cheapest to send and the most expensive to decode per wire

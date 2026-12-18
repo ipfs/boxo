@@ -19,10 +19,12 @@ import (
 	bsmsg "github.com/ipfs/boxo/bitswap/message"
 	pb "github.com/ipfs/boxo/bitswap/message/pb"
 	iface "github.com/ipfs/boxo/bitswap/network"
+	"github.com/ipfs/go-cid"
 	"github.com/ipfs/go-test/random"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-msgio"
+	mh "github.com/multiformats/go-multihash"
 	"github.com/stretchr/testify/require"
 )
 
@@ -218,8 +220,37 @@ func TestInboundMessageElementsUnlimitedByDefault(t *testing.T) {
 		n, r := newInboundNet(1)
 		s, remote, done := openStream(t, n)
 
-		send(remote, wantMessage(t, DefaultMaxMessageElements+1))
-		require.Len(t, (<-r.messages).Wantlist(), DefaultMaxMessageElements+1)
+		// More entries than boxo senders put in one message, in a message
+		// that fits the default size limit.
+		const entries = 1<<16 + 1
+		send(remote, wantMessage(t, entries))
+		require.Len(t, (<-r.messages).Wantlist(), entries)
+
+		remote.Close()
+		<-done
+		require.False(t, s.reset.Load())
+	})
+}
+
+func TestInboundElementLimitAcceptsOlderSenders(t *testing.T) {
+	// Boxo senders up to v0.43.0 split messages only at 2 MiB, which fits
+	// this many cancel entries for CIDv1 with sha1 digests, the shortest
+	// digests boxo accepts by default.
+	const entries = 74_899
+	m := bsmsg.New(false)
+	for i := range entries {
+		h, err := mh.Sum(binary.AppendUvarint(nil, uint64(i)), mh.SHA1, -1)
+		require.NoError(t, err)
+		m.Cancel(cid.NewCidV1(cid.Raw, h))
+	}
+	frame := encode(t, m)
+
+	synctest.Test(t, func(t *testing.T) {
+		n, r := newInboundNet(1, WithMaxMessageElements(DefaultMaxMessageElements))
+		s, remote, done := openStream(t, n)
+
+		send(remote, frame)
+		require.Len(t, (<-r.messages).Wantlist(), entries)
 
 		remote.Close()
 		<-done

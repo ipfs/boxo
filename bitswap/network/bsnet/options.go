@@ -11,11 +11,11 @@ import (
 )
 
 // DefaultMaxMessageElements is the element limit boxo recommends for
-// [WithMaxMessageElements]. It is not applied unless a caller passes it. Boxo
-// senders split their messages at this count. Older boxo versions split only
-// at 2 MiB, which fits about 75,000 cancel entries for CIDs with 20-byte
-// digests, so this limit can reset their streams.
-const DefaultMaxMessageElements = defaults.MaxMessageElements
+// [WithMaxMessageElements]. It is not applied unless a caller passes it. It is
+// twice the count at which boxo senders split their messages, so it also
+// accepts messages from older boxo versions, which split only at 2 MiB: about
+// 75,000 cancel entries for CIDs with 20-byte digests.
+const DefaultMaxMessageElements = 2 * defaults.MaxMessageElements
 
 // DefaultInboundBudget is the inbound budget, in wire bytes, that boxo
 // recommends for [WithInboundBudget]. It is not applied unless a caller passes
@@ -38,7 +38,7 @@ const DefaultInboundPeerBudget = 8 << 20
 //
 // With [WithMaxMessageElements] set to [DefaultMaxMessageElements], a message
 // over the limit is rejected before it is decoded, and the measured factor is
-// below 9.
+// below 16.
 const InboundMemoryFactor = 214
 
 type NetOpt func(*Settings)
