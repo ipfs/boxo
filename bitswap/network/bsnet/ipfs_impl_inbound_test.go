@@ -32,12 +32,20 @@ type pipeStream struct {
 	network.Stream
 	pipe  net.Conn
 	reset atomic.Bool
+	// deadlineErr, if set, is returned by SetReadDeadline.
+	deadlineErr error
 }
 
-func (s *pipeStream) Read(b []byte) (int, error)        { return s.pipe.Read(b) }
-func (s *pipeStream) SetReadDeadline(t time.Time) error { return s.pipe.SetReadDeadline(t) }
-func (s *pipeStream) Close() error                      { return s.pipe.Close() }
-func (s *pipeStream) Conn() network.Conn                { return pipeConn{} }
+func (s *pipeStream) Read(b []byte) (int, error) { return s.pipe.Read(b) }
+func (s *pipeStream) Close() error               { return s.pipe.Close() }
+func (s *pipeStream) Conn() network.Conn         { return pipeConn{} }
+
+func (s *pipeStream) SetReadDeadline(t time.Time) error {
+	if s.deadlineErr != nil {
+		return s.deadlineErr
+	}
+	return s.pipe.SetReadDeadline(t)
+}
 
 func (s *pipeStream) Reset() error {
 	s.reset.Store(true)
@@ -80,8 +88,13 @@ func newInboundNet(queued int, opts ...NetOpt) (*impl, *inboundReceiver) {
 // handler is stopped at cleanup, so a failed assertion cannot leave it blocked
 // in the synctest bubble.
 func openStream(t *testing.T, n *impl) (*pipeStream, net.Conn, chan struct{}) {
+	return startStream(t, n, &pipeStream{})
+}
+
+// startStream is openStream for a stream the test has configured.
+func startStream(t *testing.T, n *impl, s *pipeStream) (*pipeStream, net.Conn, chan struct{}) {
 	local, remote := net.Pipe()
-	s := &pipeStream{pipe: local}
+	s.pipe = local
 	done := make(chan struct{})
 	go func() {
 		n.handleNewStream(s)
@@ -288,7 +301,7 @@ func TestInboundBudgetWaitTimeout(t *testing.T) {
 		frame := blockMessage(t, 600)
 		send(remoteB, frame)
 
-		time.Sleep(sendTimeout(frameLen(frame)) - time.Second)
+		time.Sleep(inboundWaitTimeout - time.Second)
 		require.False(t, sB.reset.Load(), "stream must wait for the budget, not be reset")
 
 		time.Sleep(2 * time.Second)
@@ -328,25 +341,129 @@ func TestInboundBudgetStalledSender(t *testing.T) {
 	})
 }
 
-func TestInboundBudgetKeepsIdleStreamOpen(t *testing.T) {
+func TestInboundLimitsKeepIdleStreamOpen(t *testing.T) {
+	for name, opt := range map[string]NetOpt{
+		"budget":  WithInboundBudget(1000),
+		"reserve": WithInboundReserve(new(reserveRecorder).reserve),
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				n, r := newInboundNet(1, opt)
+				s, remote, done := openStream(t, n)
+
+				send(remote, wantMessage(t, 1))
+				<-r.messages
+
+				// The deadline set for a message must not outlive it.
+				time.Sleep(time.Hour)
+				require.False(t, s.reset.Load())
+
+				send(remote, wantMessage(t, 1))
+				<-r.messages
+
+				remote.Close()
+				<-done
+				require.False(t, s.reset.Load())
+			})
+		})
+	}
+}
+
+func TestInboundBudgetSmallBehindLarge(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		n, r := newInboundNet(1, WithInboundBudget(1000))
+		n, r := newInboundNet(0, WithInboundBudget(2<<20))
+		_, remoteA, _ := openStream(t, n)
+		sB, remoteB, _ := openStream(t, n)
+		sC, remoteC, _ := openStream(t, n)
+
+		// A holds most of the budget while it is processed.
+		send(remoteA, blockMessage(t, 1<<20+1<<19))
+		synctest.Wait()
+		require.EqualValues(t, 1, r.received.Load())
+
+		// B declares a message that does not fit and waits at the head of
+		// the queue. Its body would be allowed far longer than the wait.
+		const sizeB = 1 << 20
+		require.Greater(t, sendTimeout(sizeB), 2*inboundWaitTimeout)
+		send(remoteB, binary.AppendUvarint(nil, sizeB))
+		synctest.Wait()
+
+		// C fits in the free budget but queues behind B.
+		time.Sleep(time.Second)
+		send(remoteC, wantMessage(t, 1))
+		synctest.Wait()
+		require.EqualValues(t, 1, r.received.Load())
+
+		// B gives up first, then C gets its share before its own wait ends.
+		time.Sleep(inboundWaitTimeout)
+		synctest.Wait()
+		require.True(t, sB.reset.Load(), "the head of the queue must give up at the wait limit")
+		require.False(t, sC.reset.Load(), "a message behind it must not time out first")
+		require.EqualValues(t, 2, r.received.Load())
+	})
+}
+
+func TestInboundReserveStalledBody(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var rec reserveRecorder
+		n, r := newInboundNet(1, WithInboundReserve(rec.reserve))
 		s, remote, done := openStream(t, n)
 
-		send(remote, wantMessage(t, 1))
-		<-r.messages
+		// Declare a message and never send its body.
+		const size = 500
+		send(remote, binary.AppendUvarint(nil, size))
 
-		// The deadline set for a message must not outlive it.
-		time.Sleep(time.Hour)
+		time.Sleep(sendTimeout(size) - time.Second)
 		require.False(t, s.reset.Load())
+		_, released := rec.state()
+		require.Zero(t, released, "the declared message must hold its reservation")
 
-		send(remote, wantMessage(t, 1))
-		<-r.messages
-
-		remote.Close()
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		require.True(t, s.reset.Load(), "a stalled body must be reset at its deadline")
 		<-done
-		require.False(t, s.reset.Load())
+		require.Error(t, <-r.errs)
+		_, released = rec.state()
+		require.Equal(t, 1, released, "the reservation must be released after the reset")
 	})
+}
+
+func TestInboundDeadlineFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		errNoDeadline := errors.New("deadlines not supported")
+		n, r := newInboundNet(1, WithInboundBudget(1000))
+		s, remote, done := startStream(t, n, &pipeStream{deadlineErr: errNoDeadline})
+
+		send(remote, wantMessage(t, 1))
+		<-done
+
+		require.True(t, s.reset.Load(), "a message that holds the budget without a deadline must reset the stream")
+		require.ErrorIs(t, <-r.errs, errNoDeadline)
+		require.Zero(t, r.received.Load())
+		require.True(t, n.inboundBudget.TryAcquire(1000), "the budget must be free after the reset")
+	})
+}
+
+// sizeReader is a msgio.Reader that declares a fixed size.
+type sizeReader struct {
+	msgio.Reader
+	size int
+}
+
+func (r sizeReader) NextMsgLen() (int, error) { return r.size, nil }
+
+func TestInboundNegativeSize(t *testing.T) {
+	// msgio returns a negative size for large lengths on 32-bit platforms.
+	var rec reserveRecorder
+	n, _ := newInboundNet(1, WithInboundBudget(1000), WithInboundReserve(rec.reserve))
+	s := &pipeStream{}
+	s.pipe, _ = net.Pipe()
+	defer s.pipe.Close()
+
+	err := n.receiveMessage(s, sizeReader{size: -1})
+	require.ErrorIs(t, err, msgio.ErrMsgTooLarge)
+	sizes, _ := rec.state()
+	require.Empty(t, sizes, "a negative size must be rejected before it is admitted")
 }
 
 func TestInboundIdleTimeout(t *testing.T) {

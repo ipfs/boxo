@@ -88,9 +88,10 @@ func WithMaxMessageElements(n int) NetOpt {
 }
 
 // WithInboundBudget sets how many wire bytes of inbound messages may be read
-// and processed at once, across all streams. A message waits until enough of
-// the budget is free, and its stream is reset if it waits too long. A message
-// larger than the budget takes all of it and is processed alone. Zero or a
+// and processed at once, across all streams. A message waits up to 10 seconds
+// until enough of the budget is free, otherwise its stream is reset. A message
+// larger than the budget takes all of it and is processed alone. While a
+// message is read, its body has a deadline based on its size. Zero or a
 // negative value means no budget, which is the default. [DefaultInboundBudget]
 // is the recommended value, and [InboundMemoryFactor] converts a memory target
 // into a budget.
@@ -113,8 +114,10 @@ func WithInboundIdleTimeout(d time.Duration) NetOpt {
 // InboundReserveFunc is called for every inbound message the network admits,
 // with the size the peer declared, before the message is read. It lets an
 // application account for the memory the message will use. ctx ends at the
-// deadline for admitting the message, so the function may wait for resources
-// until then; ctx is not valid after the function returns. An error resets the
+// deadline for admitting the message, 10 seconds after the network starts to
+// admit it, so the function may wait for resources until then; ctx is not
+// valid after the function returns. While the message is read, its body has a
+// deadline based on its size. An error resets the
 // stream. Otherwise release, if not nil, is called once after the receivers
 // have processed the message or after reading or decoding it failed.
 type InboundReserveFunc func(ctx context.Context, size int) (release func(), err error)
