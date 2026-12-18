@@ -58,6 +58,11 @@ const (
 	// that could exhaust memory or cause other issues.
 	MaximumAllowedCid = binary.MaxVarintLen64*4 + MaximumHashLength
 
+	// MaxMessageElements is the largest number of wantlist entries, blocks
+	// and block presences, in total, that boxo puts in one message. The limit
+	// boxo recommends to receivers is twice this count.
+	MaxMessageElements = 1 << 16
+
 	// RebroadcastDelay is the default delay to trigger broadcast of
 	// random CIDs in the wantlist.
 	RebroadcastDelay = time.Minute

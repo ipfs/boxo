@@ -579,6 +579,41 @@ func TestSendingLargeMessages(t *testing.T) {
 	}
 }
 
+func TestSendingManyEntries(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	messagesSent := make(chan []bsmsg.Entry)
+	resetChan := make(chan struct{}, 1)
+	fakeSender := newFakeMessageSender(resetChan, messagesSent, true)
+	fakenet := &fakeMessageNetwork{nil, nil, fakeSender}
+	dhtm := &fakeDontHaveTimeoutMgr{}
+	rnd := random.New()
+	peerID := rnd.Peers(1)[0]
+
+	messageQueue := newMessageQueue(ctx, peerID, fakenet, maxMessageSize, sendErrorBackoff, maxValidLatency, dhtm, nil)
+	messageQueue.maxMessageElements = 3
+
+	wantBlocks := rnd.Cids(10)
+	messageQueue.Startup()
+	defer messageQueue.Shutdown()
+	messageQueue.AddWants(wantBlocks, []cid.Cid{})
+	messages := collectMessages(ctx, t, messagesSent, 5*collectTimeout)
+
+	// The messages are far below the size limit, so only the element limit
+	// splits them: [***] [***] [***] [*]
+	if len(messages) != 4 {
+		t.Fatal("expected 4 messages to be sent, got", len(messages))
+	}
+	for _, m := range messages {
+		if len(m) > 3 {
+			t.Fatal("message over the element limit:", len(m))
+		}
+	}
+	if totalEntriesLength(messages) != len(wantBlocks) {
+		t.Fatal("wrong number of wants")
+	}
+}
+
 func TestSendToPeerThatDoesntSupportHave(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

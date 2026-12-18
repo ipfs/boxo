@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"os"
 	"sync/atomic"
 	"time"
 
@@ -20,6 +22,7 @@ import (
 	"github.com/libp2p/go-msgio"
 	ma "github.com/multiformats/go-multiaddr"
 	"github.com/multiformats/go-multistream"
+	"golang.org/x/sync/semaphore"
 )
 
 var log = logging.Logger("bitswap/bsnet")
@@ -46,7 +49,22 @@ func NewFromIpfsHost(host host.Host, opts ...NetOpt) iface.BitSwapNetwork {
 		supportedProtocols: s.SupportedProtocols,
 		connectEvtMgr:      s.connEvtMgr,
 
+		maxMessageSize:     network.MessageSizeMax,
+		maxMessageElements: s.maxMessageElements,
+		inboundIdleTimeout: max(s.inboundIdleTimeout, 0),
+		inboundReserve:     s.inboundReserve,
+
 		metrics: newMetrics(),
+	}
+	if s.maxMessageSize > 0 {
+		bitswapNetwork.maxMessageSize = s.maxMessageSize
+	}
+	if s.inboundBudget > 0 {
+		bitswapNetwork.inboundBudget = semaphore.NewWeighted(s.inboundBudget)
+		bitswapNetwork.inboundBudgetSize = s.inboundBudget
+	}
+	if s.inboundPeerBudget > 0 {
+		bitswapNetwork.inboundPeerBudget = newPeerBudget(s.inboundPeerBudget)
 	}
 
 	return &bitswapNetwork
@@ -82,6 +100,14 @@ type impl struct {
 
 	// inbound messages from the network are forwarded to the receiver
 	receivers []iface.Receiver
+
+	maxMessageSize     int
+	maxMessageElements int
+	inboundBudget      *semaphore.Weighted
+	inboundBudgetSize  int64
+	inboundPeerBudget  *peerBudget
+	inboundIdleTimeout time.Duration
+	inboundReserve     InboundReserveFunc
 
 	metrics *metrics
 }
@@ -500,10 +526,15 @@ func (bsnet *impl) handleNewStream(s network.Stream) {
 		return
 	}
 
-	reader := msgio.NewVarintReaderSize(s, network.MessageSizeMax)
+	reader := msgio.NewVarintReaderSize(s, bsnet.maxMessageSize)
 	for {
-		received, size, err := bsmsg.FromMsgReader(reader)
-		if err != nil {
+		if err := bsnet.receiveMessage(s, reader); err != nil {
+			if errors.Is(err, errInboundIdle) {
+				// An idle stream is normal, not a receive error.
+				_ = s.Reset()
+				log.Debugf("bitswap net handleNewStream from %s: %s", s.Conn().RemotePeer(), err)
+				return
+			}
 			if err != io.EOF {
 				_ = s.Reset()
 				for _, v := range bsnet.receivers {
@@ -513,17 +544,146 @@ func (bsnet *impl) handleNewStream(s network.Stream) {
 			}
 			return
 		}
+	}
+}
 
-		bsnet.metrics.ResponseSizes.Observe(float64(size))
-		p := s.Conn().RemotePeer()
-		ctx := context.Background()
-		log.Debugf("bitswap net handleNewStream from %s", s.Conn().RemotePeer())
-		bsnet.connectEvtMgr.OnMessage(s.Conn().RemotePeer())
-		atomic.AddUint64(&bsnet.stats.MessagesRecvd, 1)
-		for _, v := range bsnet.receivers {
-			v.ReceiveMessage(ctx, p, received)
+// errInboundIdle is returned when the peer starts no new message within the
+// inbound idle timeout.
+var errInboundIdle = errors.New("inbound stream idle")
+
+// inboundWaitTimeout is how long an inbound message may wait in each budget
+// queue: once for the budget of its peer, then once for the shared budget and
+// the reserve hook. It is the same for every size and starts when the message
+// joins the queue, so the message at the head of a queue always gives up
+// before the ones behind it. The two waits together are shorter than the time
+// boxo senders wait before they retry.
+const inboundWaitTimeout = 10 * time.Second
+
+// receiveMessage reads one message from the stream and hands it to the
+// receivers.
+func (bsnet *impl) receiveMessage(s network.Stream, reader msgio.Reader) error {
+	switch {
+	case bsnet.inboundIdleTimeout > 0:
+		setReadDeadline(s, time.Now().Add(bsnet.inboundIdleTimeout))
+	case bsnet.holdsInbound():
+		// Clear the deadline of the previous message: waiting for the next
+		// one has no deadline.
+		setReadDeadline(s, time.Time{})
+	}
+
+	size, err := reader.NextMsgLen()
+	if err != nil {
+		if bsnet.inboundIdleTimeout > 0 && isTimeout(err) {
+			return errInboundIdle
+		}
+		return err
+	}
+	// msgio converts the declared length to an int, which is negative for
+	// large lengths on 32-bit platforms.
+	if size < 0 || size > bsnet.maxMessageSize {
+		return fmt.Errorf("inbound message of %d bytes: %w", size, msgio.ErrMsgTooLarge)
+	}
+
+	p := s.Conn().RemotePeer()
+	if bsnet.holdsInbound() {
+		release, err := bsnet.admit(p, size)
+		if err != nil {
+			return err
+		}
+		defer release()
+	}
+	if bsnet.holdsInbound() || bsnet.inboundIdleTimeout > 0 {
+		// Without a deadline, a peer that stops sending would hold the
+		// budget and the reservation for as long as the stream is open.
+		if err := setReadDeadline(s, time.Now().Add(sendTimeout(size))); err != nil && bsnet.holdsInbound() {
+			return fmt.Errorf("setting the read deadline: %w", err)
 		}
 	}
+
+	received, size, err := bsmsg.FromMsgReaderWithLimit(reader, bsnet.maxMessageElements)
+	if err != nil {
+		return err
+	}
+
+	bsnet.metrics.ResponseSizes.Observe(float64(size))
+	ctx := context.Background()
+	log.Debugf("bitswap net handleNewStream from %s", p)
+	bsnet.connectEvtMgr.OnMessage(p)
+	atomic.AddUint64(&bsnet.stats.MessagesRecvd, 1)
+	for _, v := range bsnet.receivers {
+		v.ReceiveMessage(ctx, p, received)
+	}
+	return nil
+}
+
+// holdsInbound reports whether an admitted message holds a share of an
+// inbound budget or a reservation until it has been processed.
+func (bsnet *impl) holdsInbound() bool {
+	return bsnet.inboundPeerBudget != nil || bsnet.inboundBudget != nil || bsnet.inboundReserve != nil
+}
+
+// admit takes the share of the budget of peer p for a message of the given
+// size, then the share of the inbound budget, then calls the reserve hook. The
+// returned function releases them in reverse order.
+func (bsnet *impl) admit(p peer.ID, size int) (func(), error) {
+	var releases []func()
+	release := func() {
+		for i := len(releases) - 1; i >= 0; i-- {
+			releases[i]()
+		}
+	}
+
+	if bsnet.inboundPeerBudget != nil && size > 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), inboundWaitTimeout)
+		r, err := bsnet.inboundPeerBudget.acquire(ctx, p, int64(size))
+		cancel()
+		if err != nil {
+			return nil, fmt.Errorf("waiting for inbound peer budget: %w", err)
+		}
+		releases = append(releases, r)
+	}
+
+	// A fresh wait: a message that waited for the budget of its peer must not
+	// join the shared queue with less time than the messages already in it.
+	ctx, cancel := context.WithTimeout(context.Background(), inboundWaitTimeout)
+	defer cancel()
+	if bsnet.inboundBudget != nil && size > 0 {
+		weight := min(int64(size), bsnet.inboundBudgetSize)
+		if err := bsnet.inboundBudget.Acquire(ctx, weight); err != nil {
+			release()
+			return nil, fmt.Errorf("waiting for inbound budget: %w", err)
+		}
+		releases = append(releases, func() { bsnet.inboundBudget.Release(weight) })
+	}
+	if bsnet.inboundReserve != nil {
+		r, err := bsnet.inboundReserve(ctx, p, size)
+		if err != nil {
+			release()
+			return nil, fmt.Errorf("reserving inbound message: %w", err)
+		}
+		if r != nil {
+			releases = append(releases, r)
+		}
+	}
+	return release, nil
+}
+
+// isTimeout reports whether err is a read deadline error. Transports report it
+// in different ways: QUIC wraps os.ErrDeadlineExceeded, yamux returns a
+// net.Error.
+func isTimeout(err error) bool {
+	var ne net.Error
+	return errors.Is(err, os.ErrDeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout())
+}
+
+// setReadDeadline sets the read deadline of s. A failure is logged and
+// returned.
+func setReadDeadline(s network.Stream, t time.Time) error {
+	err := s.SetReadDeadline(t)
+	if err != nil {
+		log.Debugf("error setting read deadline on stream from %s: %s", s.Conn().RemotePeer(), err)
+	}
+	return err
 }
 
 func (bsnet *impl) TagPeer(p peer.ID, tag string, w int) {
