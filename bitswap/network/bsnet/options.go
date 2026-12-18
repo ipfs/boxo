@@ -4,16 +4,17 @@ import (
 	"context"
 	"time"
 
+	"github.com/ipfs/boxo/bitswap/internal/defaults"
 	"github.com/ipfs/boxo/bitswap/network"
 	"github.com/libp2p/go-libp2p/core/protocol"
 )
 
 // DefaultMaxMessageElements is the element limit boxo recommends for
-// [WithMaxMessageElements]. It is not applied unless a caller passes it. It is
-// above what boxo senders produce for CIDs with 32-byte digests: senders split
-// messages at 2 MiB, which fits about 55,000 such cancel entries. CIDs with
-// shorter digests fit more.
-const DefaultMaxMessageElements = 1 << 16
+// [WithMaxMessageElements]. It is not applied unless a caller passes it. Boxo
+// senders split their messages at this count. Older boxo versions split only
+// at 2 MiB, which fits about 75,000 cancel entries for CIDs with 20-byte
+// digests, so this limit can reset their streams.
+const DefaultMaxMessageElements = defaults.MaxMessageElements
 
 // DefaultInboundBudget is the inbound budget, in wire bytes, that boxo
 // recommends for [WithInboundBudget]. It is not applied unless a caller passes

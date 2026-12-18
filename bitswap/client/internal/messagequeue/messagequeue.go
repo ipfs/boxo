@@ -8,6 +8,7 @@ import (
 	"time"
 
 	bswl "github.com/ipfs/boxo/bitswap/client/wantlist"
+	"github.com/ipfs/boxo/bitswap/internal/defaults"
 	bsmsg "github.com/ipfs/boxo/bitswap/message"
 	pb "github.com/ipfs/boxo/bitswap/message/pb"
 	bsnet "github.com/ipfs/boxo/bitswap/network"
@@ -69,6 +70,9 @@ type MessageQueue struct {
 	// The maximum size of a message in bytes. Any overflow is put into the
 	// next message
 	maxMessageSize int
+	// The maximum number of entries in a message. Any overflow is put into
+	// the next message
+	maxMessageElements int
 
 	// The amount of time to wait when there's an error sending to a peer
 	// before retrying
@@ -298,21 +302,22 @@ func newMessageQueue(
 ) *MessageQueue {
 	ctx, cancel := context.WithCancel(ctx)
 	return &MessageQueue{
-		ctx:              ctx,
-		shutdown:         cancel,
-		p:                p,
-		network:          network,
-		dhTimeoutMgr:     dhTimeoutMgr,
-		maxMessageSize:   maxMsgSize,
-		bcstWants:        newRecallWantList(),
-		peerWants:        newRecallWantList(),
-		cancels:          cid.NewSet(),
-		outgoingWork:     make(chan struct{}, 1),
-		responses:        make(chan []cid.Cid, 8),
-		rebroadcastNow:   make(chan struct{}),
-		sendErrorBackoff: sendErrorBackoff,
-		maxValidLatency:  maxValidLatency,
-		priority:         maxPriority,
+		ctx:                ctx,
+		shutdown:           cancel,
+		p:                  p,
+		network:            network,
+		dhTimeoutMgr:       dhTimeoutMgr,
+		maxMessageSize:     maxMsgSize,
+		maxMessageElements: defaults.MaxMessageElements,
+		bcstWants:          newRecallWantList(),
+		peerWants:          newRecallWantList(),
+		cancels:            cid.NewSet(),
+		outgoingWork:       make(chan struct{}, 1),
+		responses:          make(chan []cid.Cid, 8),
+		rebroadcastNow:     make(chan struct{}),
+		sendErrorBackoff:   sendErrorBackoff,
+		maxValidLatency:    maxValidLatency,
+		priority:           maxPriority,
 		// For performance reasons we just clear out the fields of the message
 		// after using it, instead of creating a new one every time.
 		msg:    bsmsg.New(false),
@@ -738,6 +743,12 @@ func (mq *MessageQueue) pendingWorkCount() int {
 	return mq.bcstWants.pending.Len() + mq.peerWants.pending.Len() + mq.cancels.Len()
 }
 
+// full reports whether a message of the given size and number of entries
+// must not grow.
+func (mq *MessageQueue) full(size, entries int) bool {
+	return size >= mq.maxMessageSize || entries >= mq.maxMessageElements
+}
+
 // Convert the lists of wants into a Bitswap message
 func (mq *MessageQueue) extractOutgoingMessage(supportsHave bool) (bsmsg.BitSwapMessage, func()) {
 	// Get broadcast and regular wantlist entries.
@@ -780,7 +791,7 @@ func (mq *MessageQueue) extractOutgoingMessage(supportsHave bool) (bsmsg.BitSwap
 		msgSize += mq.msg.Cancel(c)
 		sentCancels++
 
-		if msgSize >= mq.maxMessageSize {
+		if mq.full(msgSize, sentCancels+sentPeerEntries+sentBcstEntries) {
 			goto FINISH
 		}
 	}
@@ -792,7 +803,7 @@ func (mq *MessageQueue) extractOutgoingMessage(supportsHave bool) (bsmsg.BitSwap
 		msgSize += mq.msg.AddEntry(e.Cid, e.Priority, e.WantType, true)
 		sentPeerEntries++
 
-		if msgSize >= mq.maxMessageSize {
+		if mq.full(msgSize, sentCancels+sentPeerEntries+sentBcstEntries) {
 			goto FINISH
 		}
 	}
@@ -811,7 +822,7 @@ func (mq *MessageQueue) extractOutgoingMessage(supportsHave bool) (bsmsg.BitSwap
 		msgSize += mq.msg.AddEntry(e.Cid, e.Priority, wantType, false)
 		sentBcstEntries++
 
-		if msgSize >= mq.maxMessageSize {
+		if mq.full(msgSize, sentCancels+sentPeerEntries+sentBcstEntries) {
 			goto FINISH
 		}
 	}
