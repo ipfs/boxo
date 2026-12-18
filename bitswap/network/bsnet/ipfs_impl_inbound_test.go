@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"os"
 	"slices"
@@ -549,8 +551,24 @@ func TestInboundIdleTimeout(t *testing.T) {
 		synctest.Wait()
 		require.True(t, s.reset.Load(), "an idle stream must be reset after the timeout")
 		<-done
-		require.ErrorIs(t, <-r.errs, os.ErrDeadlineExceeded)
+		require.Empty(t, r.errs, "an idle stream is not a receive error")
 	})
+}
+
+// timeoutError is a net.Error that does not wrap os.ErrDeadlineExceeded, like
+// the deadline error of yamux.
+type timeoutError struct{}
+
+func (timeoutError) Error() string   { return "i/o deadline reached" }
+func (timeoutError) Timeout() bool   { return true }
+func (timeoutError) Temporary() bool { return true }
+
+func TestIsTimeout(t *testing.T) {
+	require.True(t, isTimeout(os.ErrDeadlineExceeded))
+	require.True(t, isTimeout(fmt.Errorf("read: %w", os.ErrDeadlineExceeded)))
+	require.True(t, isTimeout(timeoutError{}))
+	require.False(t, isTimeout(io.EOF))
+	require.False(t, isTimeout(errors.New("reset")))
 }
 
 func TestInboundIdleTimeoutActiveStream(t *testing.T) {

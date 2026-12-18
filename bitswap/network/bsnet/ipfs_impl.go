@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"os"
 	"sync/atomic"
 	"time"
 
@@ -527,6 +529,12 @@ func (bsnet *impl) handleNewStream(s network.Stream) {
 	reader := msgio.NewVarintReaderSize(s, bsnet.maxMessageSize)
 	for {
 		if err := bsnet.receiveMessage(s, reader); err != nil {
+			if errors.Is(err, errInboundIdle) {
+				// An idle stream is normal, not a receive error.
+				_ = s.Reset()
+				log.Debugf("bitswap net handleNewStream from %s: %s", s.Conn().RemotePeer(), err)
+				return
+			}
 			if err != io.EOF {
 				_ = s.Reset()
 				for _, v := range bsnet.receivers {
@@ -538,6 +546,10 @@ func (bsnet *impl) handleNewStream(s network.Stream) {
 		}
 	}
 }
+
+// errInboundIdle is returned when the peer starts no new message within the
+// inbound idle timeout.
+var errInboundIdle = errors.New("inbound stream idle")
 
 // inboundWaitTimeout is how long an inbound message may wait for the inbound
 // budget and the reserve hook. It is the same for every size, so the message
@@ -559,6 +571,9 @@ func (bsnet *impl) receiveMessage(s network.Stream, reader msgio.Reader) error {
 
 	size, err := reader.NextMsgLen()
 	if err != nil {
+		if bsnet.inboundIdleTimeout > 0 && isTimeout(err) {
+			return errInboundIdle
+		}
 		return err
 	}
 	// msgio converts the declared length to an int, which is negative for
@@ -645,6 +660,14 @@ func (bsnet *impl) admit(p peer.ID, size int) (func(), error) {
 		}
 	}
 	return release, nil
+}
+
+// isTimeout reports whether err is a read deadline error. Transports report it
+// in different ways: QUIC wraps os.ErrDeadlineExceeded, yamux returns a
+// net.Error.
+func isTimeout(err error) bool {
+	var ne net.Error
+	return errors.Is(err, os.ErrDeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout())
 }
 
 // setReadDeadline sets the read deadline of s. A failure is logged and

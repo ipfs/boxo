@@ -126,6 +126,12 @@ func WithInboundPeerBudget(n int64) NetOpt {
 // message within d. While a message is read, its body has a deadline of its
 // own based on its size. Zero or a negative value means no timeout, which is
 // the default.
+//
+// Boxo senders keep their stream open between messages. A message sent at the
+// moment the timeout expires can be lost without an error on the sender side:
+// wants are sent again later, but cancels are not. Use a timeout well above
+// the 30 second rebroadcast interval of boxo senders, for example 2 minutes or
+// more.
 func WithInboundIdleTimeout(d time.Duration) NetOpt {
 	return func(settings *Settings) {
 		settings.inboundIdleTimeout = d
