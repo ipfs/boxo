@@ -337,10 +337,13 @@ func TestCancelOverridesPendingWants(t *testing.T) {
 		wantBlocks := rnd.Cids(2)
 		cancels := []cid.Cid{wantBlocks[0], wantHaves[0]}
 
-		messageQueue.Startup()
-		defer messageQueue.Shutdown()
+		// Queue the wants and the cancels before the queue starts. The queue
+		// sends the first message as soon as it sees work, so a queue that is
+		// already running can send the wants before the cancels arrive.
 		messageQueue.AddWants(wantBlocks, wantHaves)
 		messageQueue.AddCancels(cancels)
+		messageQueue.Startup()
+		defer messageQueue.Shutdown()
 		messages := collectMessages(ctx, t, messagesSent, collectTimeout)
 
 		if totalEntriesLength(messages) != len(wantHaves)+len(wantBlocks)-len(cancels) {
