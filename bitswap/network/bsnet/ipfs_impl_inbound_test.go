@@ -76,8 +76,10 @@ func newInboundNet(queued int, opts ...NetOpt) (*impl, *inboundReceiver) {
 }
 
 // openStream starts handleNewStream on a new stream and returns it with the
-// remote end of the pipe and a channel closed when the handler returns.
-func openStream(n *impl) (*pipeStream, net.Conn, chan struct{}) {
+// remote end of the pipe and a channel closed when the handler returns. The
+// handler is stopped at cleanup, so a failed assertion cannot leave it blocked
+// in the synctest bubble.
+func openStream(t *testing.T, n *impl) (*pipeStream, net.Conn, chan struct{}) {
 	local, remote := net.Pipe()
 	s := &pipeStream{pipe: local}
 	done := make(chan struct{})
@@ -85,6 +87,19 @@ func openStream(n *impl) (*pipeStream, net.Conn, chan struct{}) {
 		n.handleNewStream(s)
 		close(done)
 	}()
+
+	r := n.receivers[0].(*inboundReceiver)
+	t.Cleanup(func() {
+		remote.Close()
+		for {
+			select {
+			case <-r.messages:
+			case <-r.errs:
+			case <-done:
+				return
+			}
+		}
+	})
 	return s, remote, done
 }
 
@@ -127,7 +142,7 @@ func frameLen(frame []byte) int {
 func TestInboundMessageSizeLimit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n, r := newInboundNet(1, WithMaxMessageSize(1024))
-		s, remote, done := openStream(n)
+		s, remote, done := openStream(t, n)
 		defer remote.Close()
 
 		send(remote, blockMessage(t, 2048))
@@ -142,7 +157,7 @@ func TestInboundMessageSizeLimit(t *testing.T) {
 func TestInboundMessageSizeDefault(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n, r := newInboundNet(1)
-		s, remote, done := openStream(n)
+		s, remote, done := openStream(t, n)
 
 		frame := blockMessage(t, network.MessageSizeMax-1024)
 		require.LessOrEqual(t, frameLen(frame), network.MessageSizeMax)
@@ -159,7 +174,7 @@ func TestInboundMessageSizeDefault(t *testing.T) {
 func TestInboundMessageElementLimit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n, r := newInboundNet(1, WithMaxMessageElements(2))
-		s, remote, done := openStream(n)
+		s, remote, done := openStream(t, n)
 		defer remote.Close()
 
 		send(remote, wantMessage(t, 2))
@@ -176,7 +191,7 @@ func TestInboundMessageElementLimit(t *testing.T) {
 func TestInboundMessageElementsUnlimitedByDefault(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n, r := newInboundNet(1)
-		s, remote, done := openStream(n)
+		s, remote, done := openStream(t, n)
 
 		send(remote, wantMessage(t, DefaultMaxMessageElements+1))
 		require.Len(t, (<-r.messages).Wantlist(), DefaultMaxMessageElements+1)
@@ -190,8 +205,8 @@ func TestInboundMessageElementsUnlimitedByDefault(t *testing.T) {
 func TestInboundBudgetWaits(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n, r := newInboundNet(0, WithInboundBudget(1000))
-		_, remoteA, doneA := openStream(n)
-		_, remoteB, doneB := openStream(n)
+		_, remoteA, doneA := openStream(t, n)
+		_, remoteB, doneB := openStream(t, n)
 
 		send(remoteA, blockMessage(t, 600))
 		synctest.Wait()
@@ -217,7 +232,7 @@ func TestInboundBudgetWaits(t *testing.T) {
 func TestInboundBudgetLargeMessageAlone(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n, r := newInboundNet(0, WithInboundBudget(100))
-		s, remote, done := openStream(n)
+		s, remote, done := openStream(t, n)
 
 		send(remote, blockMessage(t, 600))
 		synctest.Wait()
@@ -234,9 +249,9 @@ func TestInboundBudgetLargeMessageAlone(t *testing.T) {
 func TestInboundBudgetEmptyMessage(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n, r := newInboundNet(0, WithInboundBudget(100))
-		_, remoteA, doneA := openStream(n)
-		_, remoteB, doneB := openStream(n)
-		_, remoteC, doneC := openStream(n)
+		_, remoteA, doneA := openStream(t, n)
+		_, remoteB, doneB := openStream(t, n)
+		_, remoteC, doneC := openStream(t, n)
 
 		// A holds the whole budget and B queues behind it.
 		send(remoteA, blockMessage(t, 200))
@@ -265,8 +280,8 @@ func TestInboundBudgetEmptyMessage(t *testing.T) {
 func TestInboundBudgetWaitTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n, r := newInboundNet(0, WithInboundBudget(1000))
-		_, remoteA, doneA := openStream(n)
-		sB, remoteB, doneB := openStream(n)
+		_, remoteA, doneA := openStream(t, n)
+		sB, remoteB, doneB := openStream(t, n)
 
 		send(remoteA, blockMessage(t, 600))
 		synctest.Wait()
@@ -293,7 +308,7 @@ func TestInboundBudgetWaitTimeout(t *testing.T) {
 func TestInboundBudgetStalledSender(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n, r := newInboundNet(1, WithInboundBudget(1000))
-		s, remote, done := openStream(n)
+		s, remote, done := openStream(t, n)
 		defer remote.Close()
 
 		// Declare a message and never send its body.
@@ -316,7 +331,7 @@ func TestInboundBudgetStalledSender(t *testing.T) {
 func TestInboundBudgetKeepsIdleStreamOpen(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n, r := newInboundNet(1, WithInboundBudget(1000))
-		s, remote, done := openStream(n)
+		s, remote, done := openStream(t, n)
 
 		send(remote, wantMessage(t, 1))
 		<-r.messages
@@ -337,7 +352,7 @@ func TestInboundBudgetKeepsIdleStreamOpen(t *testing.T) {
 func TestInboundIdleTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n, r := newInboundNet(1, WithInboundIdleTimeout(30*time.Second))
-		s, remote, done := openStream(n)
+		s, remote, done := openStream(t, n)
 		defer remote.Close()
 
 		time.Sleep(29 * time.Second)
@@ -355,7 +370,7 @@ func TestInboundIdleTimeout(t *testing.T) {
 func TestInboundIdleTimeoutActiveStream(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n, r := newInboundNet(1, WithInboundIdleTimeout(30*time.Second))
-		s, remote, done := openStream(n)
+		s, remote, done := openStream(t, n)
 
 		// Five messages 20s apart: longer than the timeout in total, never
 		// idle for the whole timeout.
@@ -375,7 +390,7 @@ func TestInboundIdleTimeoutActiveStream(t *testing.T) {
 func TestInboundIdleTimeoutStalledBody(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n, r := newInboundNet(1, WithInboundIdleTimeout(time.Hour))
-		s, remote, done := openStream(n)
+		s, remote, done := openStream(t, n)
 		defer remote.Close()
 
 		// The body deadline replaces the idle one once a length is declared.
@@ -393,7 +408,7 @@ func TestInboundIdleTimeoutStalledBody(t *testing.T) {
 func TestInboundNoTimeoutByDefault(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n, r := newInboundNet(1)
-		s, remote, done := openStream(n)
+		s, remote, done := openStream(t, n)
 
 		time.Sleep(time.Hour)
 		synctest.Wait()
@@ -444,7 +459,7 @@ func TestInboundReserve(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var rec reserveRecorder
 		n, r := newInboundNet(0, WithInboundReserve(rec.reserve))
-		s, remote, done := openStream(n)
+		s, remote, done := openStream(t, n)
 
 		first, second := wantMessage(t, 1), wantMessage(t, 3)
 		send(remote, first)
@@ -474,7 +489,7 @@ func TestInboundReserveReleasedOnDecodeError(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var rec reserveRecorder
 		n, r := newInboundNet(1, WithInboundReserve(rec.reserve))
-		s, remote, done := openStream(n)
+		s, remote, done := openStream(t, n)
 		defer remote.Close()
 
 		garbage := bytes.Repeat([]byte{0xff}, 10)
@@ -494,7 +509,7 @@ func TestInboundReserveError(t *testing.T) {
 		errRefused := errors.New("refused")
 		rec := reserveRecorder{err: errRefused}
 		n, r := newInboundNet(1, WithInboundBudget(1000), WithInboundReserve(rec.reserve))
-		s, remote, done := openStream(n)
+		s, remote, done := openStream(t, n)
 		defer remote.Close()
 
 		send(remote, wantMessage(t, 1))
