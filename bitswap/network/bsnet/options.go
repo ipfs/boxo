@@ -27,20 +27,6 @@ const DefaultInboundBudget = 64 << 20
 // default size. It is not applied unless a caller passes it.
 const DefaultInboundPeerBudget = 8 << 20
 
-// InboundMemoryFactor is the measured upper bound of bytes allocated while
-// decoding one inbound message, per wire byte, with no element limit. Divide a
-// memory target by it to get a wire budget for [WithInboundBudget] or
-// [WithInboundPeerBudget]. It is a measurement, not a guarantee: the bytes
-// allocated by [github.com/ipfs/boxo/bitswap/message.FromMsgReader] for a
-// message of the maximum size made of empty elements, as reported by
-// runtime.MemStats.TotalAlloc, divided by the message size. The worst case is
-// empty V0 blocks, because each of them is hashed into a block.
-//
-// With [WithMaxMessageElements] set to [DefaultMaxMessageElements], a message
-// over the limit is rejected before it is decoded, and the measured factor is
-// below 16.
-const InboundMemoryFactor = 214
-
 type NetOpt func(*Settings)
 
 type Settings struct {
@@ -105,8 +91,19 @@ func WithMaxMessageElements(n int) NetOpt {
 // larger than the budget takes all of it and is processed alone. While a
 // message is read, its body has a deadline based on its size. Zero or a
 // negative value means no budget, which is the default. [DefaultInboundBudget]
-// is the recommended value, and [InboundMemoryFactor] converts a memory target
-// into a budget.
+// is the recommended value.
+//
+// Use it with [WithInboundPeerBudget]. Alone, one peer can hold the whole
+// budget with messages it declares and does not send, until their deadlines.
+//
+// The budget counts wire bytes, not memory. Decoding a message made of the
+// smallest elements allocates up to about 216 bytes per wire byte, most of it
+// garbage that is freed right away, and the decoded message holds up to about
+// 38 bytes per wire byte while it is processed. These are measurements, not
+// guarantees. [WithMaxMessageElements] does not lower these costs per wire
+// byte, but it bounds the cost of one message: with
+// [DefaultMaxMessageElements], a message of the maximum size allocates up to
+// about 90 MB and holds up to about 30 MB.
 func WithInboundBudget(n int64) NetOpt {
 	return func(settings *Settings) {
 		settings.inboundBudget = n
@@ -149,7 +146,8 @@ func WithInboundIdleTimeout(d time.Duration) NetOpt {
 // ctx ends at the deadline for admitting the message, at most 10 seconds after
 // the function is called, so the function may wait for resources until then;
 // ctx is not valid after the function returns. While the message is read, its
-// body has a deadline based on its size. An error resets the stream.
+// body has a deadline based on its size. An error resets the stream, and
+// release is then ignored, so the function must undo its own accounting.
 // Otherwise release, if not nil, is called once after the receivers have
 // processed the message or after reading or decoding it failed.
 type InboundReserveFunc func(ctx context.Context, p peer.ID, size int) (release func(), err error)
