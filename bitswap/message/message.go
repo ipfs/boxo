@@ -14,6 +14,7 @@ import (
 	pool "github.com/libp2p/go-buffer-pool"
 	"github.com/libp2p/go-libp2p/core/network"
 	msgio "github.com/libp2p/go-msgio"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -167,17 +168,58 @@ var errCidMissing = errors.New("missing cid")
 // blocks and block presences than the decoder allows.
 var ErrTooManyElements = errors.New("too many elements in bitswap message")
 
-// newMessageFromProto builds a message from pbm. A maxElements above zero
-// rejects a message with more wantlist entries, blocks and block presences in
-// total.
-func newMessageFromProto(pbm *pb.Message, maxElements int) (BitSwapMessage, error) {
-	if maxElements > 0 {
-		n := len(pbm.GetWantlist().GetEntries()) + len(pbm.GetBlocks()) + len(pbm.GetPayload()) + len(pbm.GetBlockPresences())
-		if n > maxElements {
-			return nil, fmt.Errorf("%w: %d over the limit of %d", ErrTooManyElements, n, maxElements)
+// countElements counts the wantlist entries, blocks and block presences of an
+// encoded message without decoding it. Wantlist entries are summed over every
+// wantlist field, because protobuf merges repeated embedded messages.
+func countElements(b []byte) (int, error) {
+	var n int
+	err := walkBytesFields(b, func(num protowire.Number, v []byte) error {
+		switch num {
+		case 1: // wantlist
+			return walkBytesFields(v, func(num protowire.Number, _ []byte) error {
+				if num == 1 { // entries
+					n++
+				}
+				return nil
+			})
+		case 2, 3, 4: // blocks, payload, blockPresences
+			n++
 		}
-	}
+		return nil
+	})
+	return n, err
+}
 
+// walkBytesFields calls f with the number and value of every length-delimited
+// field of the encoded message b, and skips the other fields.
+func walkBytesFields(b []byte, f func(protowire.Number, []byte) error) error {
+	for len(b) > 0 {
+		num, typ, l := protowire.ConsumeTag(b)
+		if l < 0 {
+			return protowire.ParseError(l)
+		}
+		b = b[l:]
+		if typ != protowire.BytesType {
+			l = protowire.ConsumeFieldValue(num, typ, b)
+			if l < 0 {
+				return protowire.ParseError(l)
+			}
+			b = b[l:]
+			continue
+		}
+		v, l := protowire.ConsumeBytes(b)
+		if l < 0 {
+			return protowire.ParseError(l)
+		}
+		if err := f(num, v); err != nil {
+			return err
+		}
+		b = b[l:]
+	}
+	return nil
+}
+
+func newMessageFromProto(pbm *pb.Message) (BitSwapMessage, error) {
 	m := New(pbm.Wantlist != nil && pbm.Wantlist.Full)
 
 	if pbm.Wantlist != nil {
@@ -416,6 +458,15 @@ func FromMsgReaderWithLimit(r msgio.Reader, maxElements int) (BitSwapMessage, in
 		return nil, 0, err
 	}
 
+	// Count before decoding: proto.Unmarshal allocates every element. A
+	// count that fails to parse is left to proto.Unmarshal to report.
+	if maxElements > 0 {
+		if n, err := countElements(msg); err == nil && n > maxElements {
+			r.ReleaseMsg(msg)
+			return nil, 0, fmt.Errorf("%w: %d over the limit of %d", ErrTooManyElements, n, maxElements)
+		}
+	}
+
 	pb := new(pb.Message)
 	err = proto.Unmarshal(msg, pb)
 	r.ReleaseMsg(msg)
@@ -423,7 +474,7 @@ func FromMsgReaderWithLimit(r msgio.Reader, maxElements int) (BitSwapMessage, in
 		return nil, 0, err
 	}
 
-	m, err := newMessageFromProto(pb, maxElements)
+	m, err := newMessageFromProto(pb)
 	if err != nil {
 		return nil, 0, err
 	}

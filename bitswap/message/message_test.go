@@ -2,6 +2,7 @@ package message
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"slices"
 	"testing"
@@ -15,6 +16,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/network"
 	msgio "github.com/libp2p/go-msgio"
 	mh "github.com/multiformats/go-multihash"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -49,7 +51,7 @@ func TestNewMessageFromProto(t *testing.T) {
 	if !wantlistContains(protoMessage.Wantlist, str) {
 		t.Fail()
 	}
-	m, err := newMessageFromProto(protoMessage, 0)
+	m, err := newMessageFromProto(protoMessage)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -452,5 +454,74 @@ func TestFromNetHasNoElementLimit(t *testing.T) {
 	}
 	if len(fromReader.Wantlist()) != entries {
 		t.Fatalf("FromMsgReader decoded %d entries, want %d", len(fromReader.Wantlist()), entries)
+	}
+}
+
+// readFrame decodes a raw protobuf message with the given element limit.
+func readFrame(msg []byte, limit int) (BitSwapMessage, error) {
+	frame := append(binary.AppendUvarint(nil, uint64(len(msg))), msg...)
+	m, _, err := FromMsgReaderWithLimit(msgio.NewVarintReaderSize(bytes.NewReader(frame), network.MessageSizeMax), limit)
+	return m, err
+}
+
+func TestFromMsgReaderWithLimitSumsWantlistFields(t *testing.T) {
+	// Two wantlist fields of two entries each: protobuf merges them into one
+	// wantlist of four entries, so the limit must count all four.
+	var msg []byte
+	for range 2 {
+		wl := &pb.Message_Wantlist{}
+		for _, c := range random.Cids(2) {
+			wl.Entries = append(wl.Entries, &pb.Message_Wantlist_Entry{Block: c.Bytes()})
+		}
+		b, err := proto.Marshal(wl)
+		if err != nil {
+			t.Fatal(err)
+		}
+		msg = protowire.AppendTag(msg, 1, protowire.BytesType)
+		msg = protowire.AppendBytes(msg, b)
+	}
+
+	m, err := readFrame(msg, 4)
+	if err != nil {
+		t.Fatalf("message at the limit: %s", err)
+	}
+	if len(m.Wantlist()) != 4 {
+		t.Fatalf("expected 4 merged entries, got %d", len(m.Wantlist()))
+	}
+	if _, err := readFrame(msg, 3); !errors.Is(err, ErrTooManyElements) {
+		t.Fatalf("expected ErrTooManyElements, got %v", err)
+	}
+}
+
+func TestFromMsgReaderWithLimitRejectsBeforeDecoding(t *testing.T) {
+	// Empty entries are the cheapest to send and the most expensive to
+	// decode. A message over the limit must be rejected without decoding them.
+	const entries = 100_000
+	b, err := proto.Marshal(&pb.Message_Wantlist{Entries: make([]*pb.Message_Wantlist_Entry, entries)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg := protowire.AppendBytes(protowire.AppendTag(nil, 1, protowire.BytesType), b)
+
+	if _, err := readFrame(msg, 10); !errors.Is(err, ErrTooManyElements) {
+		t.Fatalf("expected ErrTooManyElements, got %v", err)
+	}
+	allocs := testing.AllocsPerRun(5, func() {
+		_, _ = readFrame(msg, 10)
+	})
+	if allocs > 100 {
+		t.Fatalf("rejecting the message made %.0f allocations, expected it not to decode %d entries", allocs, entries)
+	}
+}
+
+func TestFromMsgReaderWithLimitMalformed(t *testing.T) {
+	// A wantlist field that declares more bytes than the message holds.
+	msg := protowire.AppendTag(nil, 1, protowire.BytesType)
+	msg = protowire.AppendVarint(msg, 100)
+	msg = append(msg, 0x0a, 0x00)
+
+	_, err := readFrame(msg, 10)
+	if err == nil || errors.Is(err, ErrTooManyElements) {
+		t.Fatalf("expected a decode error, got %v", err)
 	}
 }
