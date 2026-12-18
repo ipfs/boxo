@@ -29,12 +29,17 @@ const DefaultInboundPeerBudget = 8 << 20
 
 // InboundMemoryFactor is the measured upper bound of bytes allocated while
 // decoding one inbound message, per wire byte, with no element limit. Divide a
-// memory target by it to get a wire budget for [WithInboundBudget]. It is a
-// measurement, not a guarantee: the bytes allocated by
-// [github.com/ipfs/boxo/bitswap/message.FromNet] for a message of the maximum
-// size made of the smallest wantlist entries, as reported by
-// runtime.MemStats.TotalAlloc, divided by the message size.
-const InboundMemoryFactor = 12
+// memory target by it to get a wire budget for [WithInboundBudget] or
+// [WithInboundPeerBudget]. It is a measurement, not a guarantee: the bytes
+// allocated by [github.com/ipfs/boxo/bitswap/message.FromMsgReader] for a
+// message of the maximum size made of empty elements, as reported by
+// runtime.MemStats.TotalAlloc, divided by the message size. The worst case is
+// empty V0 blocks, because each of them is hashed into a block.
+//
+// With [WithMaxMessageElements] set to [DefaultMaxMessageElements], a message
+// over the limit is rejected before it is decoded, and the measured factor is
+// below 9.
+const InboundMemoryFactor = 214
 
 type NetOpt func(*Settings)
 
