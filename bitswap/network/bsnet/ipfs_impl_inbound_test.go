@@ -130,6 +130,21 @@ func startStream(t *testing.T, n *impl, s *pipeStream) (*pipeStream, net.Conn, c
 	return s, remote, done
 }
 
+// recv returns the next value from ch. It fails the test if none arrives
+// within an hour of the bubble's fake time, instead of ending in a synctest
+// deadlock panic.
+func recv[T any](t *testing.T, ch <-chan T) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(time.Hour):
+		t.Fatal("nothing received within an hour")
+		var zero T
+		return zero
+	}
+}
+
 // send writes b in the background, because net.Pipe writes block until the
 // handler reads.
 func send(remote net.Conn, b []byte) {
@@ -173,10 +188,10 @@ func TestInboundMessageSizeLimit(t *testing.T) {
 		defer remote.Close()
 
 		send(remote, blockMessage(t, 2048))
-		<-done
+		recv(t, done)
 
 		require.True(t, s.reset.Load(), "stream over the size limit must be reset")
-		require.ErrorIs(t, <-r.errs, msgio.ErrMsgTooLarge)
+		require.ErrorIs(t, recv(t, r.errs), msgio.ErrMsgTooLarge)
 		require.Empty(t, r.messages)
 	})
 }
@@ -189,11 +204,11 @@ func TestInboundMessageSizeDefault(t *testing.T) {
 		frame := blockMessage(t, network.MessageSizeMax-1024)
 		require.LessOrEqual(t, frameLen(frame), network.MessageSizeMax)
 		send(remote, frame)
-		m := <-r.messages
+		m := recv(t, r.messages)
 		require.Len(t, m.Blocks(), 1)
 
 		remote.Close()
-		<-done
+		recv(t, done)
 		require.False(t, s.reset.Load())
 	})
 }
@@ -205,12 +220,12 @@ func TestInboundMessageElementLimit(t *testing.T) {
 		defer remote.Close()
 
 		send(remote, wantMessage(t, 2))
-		require.Len(t, (<-r.messages).Wantlist(), 2)
+		require.Len(t, (recv(t, r.messages)).Wantlist(), 2)
 
 		send(remote, wantMessage(t, 3))
-		<-done
+		recv(t, done)
 		require.True(t, s.reset.Load(), "stream over the element limit must be reset")
-		require.ErrorIs(t, <-r.errs, bsmsg.ErrTooManyElements)
+		require.ErrorIs(t, recv(t, r.errs), bsmsg.ErrTooManyElements)
 		require.Empty(t, r.messages)
 	})
 }
@@ -224,10 +239,10 @@ func TestInboundMessageElementsUnlimitedByDefault(t *testing.T) {
 		// that fits the default size limit.
 		const entries = 1<<16 + 1
 		send(remote, wantMessage(t, entries))
-		require.Len(t, (<-r.messages).Wantlist(), entries)
+		require.Len(t, (recv(t, r.messages)).Wantlist(), entries)
 
 		remote.Close()
-		<-done
+		recv(t, done)
 		require.False(t, s.reset.Load())
 	})
 }
@@ -250,10 +265,10 @@ func TestInboundElementLimitAcceptsOlderSenders(t *testing.T) {
 		s, remote, done := openStream(t, n)
 
 		send(remote, frame)
-		require.Len(t, (<-r.messages).Wantlist(), entries)
+		require.Len(t, (recv(t, r.messages)).Wantlist(), entries)
 
 		remote.Close()
-		<-done
+		recv(t, done)
 		require.False(t, s.reset.Load())
 	})
 }
@@ -273,15 +288,15 @@ func TestInboundBudgetWaits(t *testing.T) {
 		synctest.Wait()
 		require.EqualValues(t, 1, r.received.Load(), "second message must wait for the budget")
 
-		<-r.messages
+		recv(t, r.messages)
 		synctest.Wait()
 		require.EqualValues(t, 2, r.received.Load(), "second message must pass once the budget is free")
-		<-r.messages
+		recv(t, r.messages)
 
 		remoteA.Close()
 		remoteB.Close()
-		<-doneA
-		<-doneB
+		recv(t, doneA)
+		recv(t, doneB)
 	})
 }
 
@@ -294,10 +309,10 @@ func TestInboundBudgetLargeMessageAlone(t *testing.T) {
 		synctest.Wait()
 		require.EqualValues(t, 1, r.received.Load(), "a message larger than the budget must still pass")
 		require.False(t, n.inboundBudget.TryAcquire(1), "a message larger than the budget must take all of it")
-		<-r.messages
+		recv(t, r.messages)
 
 		remote.Close()
-		<-done
+		recv(t, done)
 		require.False(t, s.reset.Load())
 	})
 }
@@ -322,14 +337,14 @@ func TestInboundBudgetEmptyMessage(t *testing.T) {
 		require.EqualValues(t, 2, r.received.Load())
 
 		for range 3 {
-			<-r.messages
+			recv(t, r.messages)
 		}
 		remoteA.Close()
 		remoteB.Close()
 		remoteC.Close()
-		<-doneA
-		<-doneB
-		<-doneC
+		recv(t, doneA)
+		recv(t, doneB)
+		recv(t, doneC)
 	})
 }
 
@@ -350,14 +365,14 @@ func TestInboundBudgetWaitTimeout(t *testing.T) {
 		time.Sleep(2 * time.Second)
 		synctest.Wait()
 		require.True(t, sB.reset.Load(), "stream must be reset when the wait times out")
-		<-doneB
-		require.ErrorIs(t, <-r.errs, context.DeadlineExceeded)
+		recv(t, doneB)
+		require.ErrorIs(t, recv(t, r.errs), context.DeadlineExceeded)
 		require.EqualValues(t, 1, r.received.Load())
 
-		<-r.messages
+		recv(t, r.messages)
 		remoteA.Close()
 		remoteB.Close()
-		<-doneA
+		recv(t, doneA)
 	})
 }
 
@@ -378,8 +393,8 @@ func TestInboundBudgetStalledSender(t *testing.T) {
 		time.Sleep(2 * time.Second)
 		synctest.Wait()
 		require.True(t, s.reset.Load(), "a stalled sender must be reset at the deadline")
-		<-done
-		require.Error(t, <-r.errs)
+		recv(t, done)
+		require.Error(t, recv(t, r.errs))
 		require.True(t, n.inboundBudget.TryAcquire(1000), "the budget must be free after the reset")
 	})
 }
@@ -395,17 +410,17 @@ func TestInboundLimitsKeepIdleStreamOpen(t *testing.T) {
 				s, remote, done := openStream(t, n)
 
 				send(remote, wantMessage(t, 1))
-				<-r.messages
+				recv(t, r.messages)
 
 				// The deadline set for a message must not outlive it.
 				time.Sleep(time.Hour)
 				require.False(t, s.reset.Load())
 
 				send(remote, wantMessage(t, 1))
-				<-r.messages
+				recv(t, r.messages)
 
 				remote.Close()
-				<-done
+				recv(t, done)
 				require.False(t, s.reset.Load())
 			})
 		})
@@ -469,7 +484,7 @@ func TestInboundPeerBudgetIsolatesPeers(t *testing.T) {
 		// Peer B is not affected.
 		_, remoteB, _ := startStream(t, n, &pipeStream{peer: "B"})
 		send(remoteB, wantMessage(t, 1))
-		<-r.messages
+		recv(t, r.messages)
 
 		// A's waiting messages give up at the wait limit, its stalled one at
 		// its body deadline.
@@ -543,10 +558,10 @@ func TestInboundPeerBudgetAlone(t *testing.T) {
 		synctest.Wait()
 		require.EqualValues(t, 1, r.received.Load())
 
-		<-r.messages
+		recv(t, r.messages)
 		synctest.Wait()
 		require.EqualValues(t, 2, r.received.Load(), "A's second message must pass once A's budget is free")
-		<-r.messages
+		recv(t, r.messages)
 		require.False(t, sA1.reset.Load())
 		require.False(t, sA2.reset.Load())
 	})
@@ -570,8 +585,8 @@ func TestInboundReserveStalledBody(t *testing.T) {
 		time.Sleep(2 * time.Second)
 		synctest.Wait()
 		require.True(t, s.reset.Load(), "a stalled body must be reset at its deadline")
-		<-done
-		require.Error(t, <-r.errs)
+		recv(t, done)
+		require.Error(t, recv(t, r.errs))
 		_, released = rec.state()
 		require.Equal(t, 1, released, "the reservation must be released after the reset")
 	})
@@ -584,10 +599,10 @@ func TestInboundDeadlineFailure(t *testing.T) {
 		s, remote, done := startStream(t, n, &pipeStream{deadlineErr: errNoDeadline})
 
 		send(remote, wantMessage(t, 1))
-		<-done
+		recv(t, done)
 
 		require.True(t, s.reset.Load(), "a message that holds the budget without a deadline must reset the stream")
-		require.ErrorIs(t, <-r.errs, errNoDeadline)
+		require.ErrorIs(t, recv(t, r.errs), errNoDeadline)
 		require.Zero(t, r.received.Load())
 		require.True(t, n.inboundBudget.TryAcquire(1000), "the budget must be free after the reset")
 	})
@@ -628,7 +643,7 @@ func TestInboundIdleTimeout(t *testing.T) {
 		time.Sleep(2 * time.Second)
 		synctest.Wait()
 		require.True(t, s.reset.Load(), "an idle stream must be reset after the timeout")
-		<-done
+		recv(t, done)
 		require.Empty(t, r.errs, "an idle stream is not a receive error")
 	})
 }
@@ -659,12 +674,12 @@ func TestInboundIdleTimeoutActiveStream(t *testing.T) {
 		for range 5 {
 			time.Sleep(20 * time.Second)
 			send(remote, wantMessage(t, 1))
-			<-r.messages
+			recv(t, r.messages)
 		}
 		require.False(t, s.reset.Load())
 
 		remote.Close()
-		<-done
+		recv(t, done)
 		require.False(t, s.reset.Load())
 	})
 }
@@ -682,8 +697,8 @@ func TestInboundIdleTimeoutStalledBody(t *testing.T) {
 		time.Sleep(sendTimeout(size) + time.Second)
 		synctest.Wait()
 		require.True(t, s.reset.Load(), "a stalled body must be reset at its own deadline")
-		<-done
-		require.Error(t, <-r.errs)
+		recv(t, done)
+		require.Error(t, recv(t, r.errs))
 	})
 }
 
@@ -703,7 +718,7 @@ func TestInboundNoTimeoutByDefault(t *testing.T) {
 		require.False(t, s.reset.Load())
 
 		remote.Close()
-		<-done
+		recv(t, done)
 		require.False(t, s.reset.Load())
 		require.Empty(t, r.messages)
 	})
@@ -752,15 +767,15 @@ func TestInboundReserve(t *testing.T) {
 		require.Equal(t, []int{frameLen(first)}, sizes)
 		require.Zero(t, released, "the reservation must be held while the message is processed")
 
-		<-r.messages
+		recv(t, r.messages)
 		synctest.Wait()
 		_, released = rec.state()
 		require.Equal(t, 1, released)
 
 		send(remote, second)
-		<-r.messages
+		recv(t, r.messages)
 		remote.Close()
-		<-done
+		recv(t, done)
 		require.False(t, s.reset.Load())
 
 		sizes, released = rec.state()
@@ -776,7 +791,7 @@ func TestInboundReservePeer(t *testing.T) {
 		_, remote, _ := startStream(t, n, &pipeStream{peer: "A"})
 
 		send(remote, wantMessage(t, 1))
-		<-r.messages
+		recv(t, r.messages)
 
 		rec.mu.Lock()
 		defer rec.mu.Unlock()
@@ -793,10 +808,10 @@ func TestInboundReserveReleasedOnDecodeError(t *testing.T) {
 
 		garbage := bytes.Repeat([]byte{0xff}, 10)
 		send(remote, append(binary.AppendUvarint(nil, uint64(len(garbage))), garbage...))
-		<-done
+		recv(t, done)
 
 		require.True(t, s.reset.Load())
-		require.Error(t, <-r.errs)
+		require.Error(t, recv(t, r.errs))
 		sizes, released := rec.state()
 		require.Equal(t, []int{len(garbage)}, sizes)
 		require.Equal(t, 1, released)
@@ -812,10 +827,10 @@ func TestInboundReserveError(t *testing.T) {
 		defer remote.Close()
 
 		send(remote, wantMessage(t, 1))
-		<-done
+		recv(t, done)
 
 		require.True(t, s.reset.Load(), "a refused message must reset the stream")
-		require.ErrorIs(t, <-r.errs, errRefused)
+		require.ErrorIs(t, recv(t, r.errs), errRefused)
 		require.Zero(t, r.received.Load())
 		require.True(t, n.inboundBudget.TryAcquire(1000), "the budget must be free after a refusal")
 	})
