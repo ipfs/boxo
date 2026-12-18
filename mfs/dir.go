@@ -8,6 +8,7 @@ import (
 	"path"
 	"sync"
 	"time"
+	"weak"
 
 	chunker "github.com/ipfs/boxo/chunker"
 	dag "github.com/ipfs/boxo/ipld/merkledag"
@@ -34,6 +35,21 @@ type Directory struct {
 	// are synched with the underlying `unixfsDir` node in `sync()`.
 	entriesCache map[string]FSNode
 
+	// flushedEntries holds, by weak reference, the entries a flush dropped
+	// from entriesCache. A flush drops them so the garbage collector can free
+	// the ones nobody uses, but a caller may still hold one: a directory it
+	// looked up and is about to change, or a file with an open descriptor.
+	// While such an entry is alive it stays the only object for its name: a
+	// lookup returns it instead of loading a second one from the DAG, and it
+	// moves back to entriesCache as soon as it changes (see retainChild), so
+	// the change reaches the next sync. Without this a flush left two objects
+	// for one path, and changes made through the older one were lost.
+	flushedEntries map[string]weakFSNode
+	// flushedCanary is cleared by the garbage collector's next run. Entries
+	// of flushedEntries can only have died if it is cleared, so a flush looks
+	// for dead entries only then.
+	flushedCanary weak.Pointer[gcCanary]
+
 	lock sync.Mutex
 	// TODO: What content is being protected here exactly? The entire directory?
 
@@ -54,6 +70,39 @@ type Directory struct {
 	// behind it. Inherited from the parent, set at the root via WithFetchTimeout.
 	fetchTimeout time.Duration
 }
+
+// weakFSNode is a weak reference to a *Directory or a *File.
+type weakFSNode struct {
+	dir  weak.Pointer[Directory]
+	file weak.Pointer[File]
+}
+
+func makeWeakFSNode(n FSNode) (weakFSNode, bool) {
+	switch n := n.(type) {
+	case *Directory:
+		return weakFSNode{dir: weak.Make(n)}, true
+	case *File:
+		return weakFSNode{file: weak.Make(n)}, true
+	default:
+		return weakFSNode{}, false
+	}
+}
+
+// value returns the referenced node, or nil once it has been collected.
+func (w weakFSNode) value() FSNode {
+	if d := w.dir.Value(); d != nil {
+		return d
+	}
+	if f := w.file.Value(); f != nil {
+		return f
+	}
+	return nil
+}
+
+// gcCanary is an object nothing refers to: a weak reference to it is cleared
+// by the next garbage collection. It is big enough to get an allocation of
+// its own, which smaller objects do not.
+type gcCanary [16]byte
 
 // NewDirectory constructs a new MFS directory.
 //
@@ -88,12 +137,13 @@ func NewDirectory(ctx context.Context, name string, node ipld.Node, parent paren
 			parent:     parent,
 			dagService: dserv,
 		},
-		ctx:          ctx,
-		unixfsDir:    db,
-		prov:         prov,
-		entriesCache: make(map[string]FSNode),
-		chunker:      parent.getChunker(),      // inherit from parent
-		fetchTimeout: parent.getFetchTimeout(), // inherit from parent
+		ctx:            ctx,
+		unixfsDir:      db,
+		prov:           prov,
+		entriesCache:   make(map[string]FSNode),
+		flushedEntries: make(map[string]weakFSNode),
+		chunker:        parent.getChunker(),      // inherit from parent
+		fetchTimeout:   parent.getFetchTimeout(), // inherit from parent
 	}, nil
 }
 
@@ -147,12 +197,13 @@ func newEmptyDirectory(ctx context.Context, name string, p parent, dserv ipld.DA
 			parent:     p,
 			dagService: dserv,
 		},
-		ctx:          ctx,
-		unixfsDir:    db,
-		prov:         prov,
-		entriesCache: make(map[string]FSNode),
-		chunker:      c,
-		fetchTimeout: p.getFetchTimeout(),
+		ctx:            ctx,
+		unixfsDir:      db,
+		prov:           prov,
+		entriesCache:   make(map[string]FSNode),
+		flushedEntries: make(map[string]weakFSNode),
+		chunker:        c,
+		fetchTimeout:   p.getFetchTimeout(),
 	}, nil
 }
 
@@ -223,6 +274,10 @@ func (d *Directory) localUpdate(c child) (*dag.ProtoNode, error) {
 	if err != nil {
 		return nil, err
 	}
+
+	// The child that sent this update has changed: cache it again if a flush
+	// dropped it, so the next sync reads its node from the live object.
+	d.cachedChild(c.Name)
 
 	// TODO: Clearly define how are we propagating changes to lower layers
 	// like UnixFS.
@@ -318,6 +373,50 @@ func (d *Directory) Uncache(name string) {
 	d.lock.Lock()
 	defer d.lock.Unlock()
 	delete(d.entriesCache, name)
+	delete(d.flushedEntries, name)
+}
+
+// cachedChild returns the live object for the entry 'name', if there is one.
+// An entry that a flush dropped from the cache and that is still in use is
+// put back in the cache. It must be called with d.lock held.
+func (d *Directory) cachedChild(name string) (FSNode, bool) {
+	if entry, ok := d.entriesCache[name]; ok {
+		return entry, true
+	}
+	w, ok := d.flushedEntries[name]
+	if !ok {
+		return nil, false
+	}
+	delete(d.flushedEntries, name)
+	entry := w.value()
+	if entry == nil {
+		return nil, false
+	}
+	d.entriesCache[name] = entry
+	return entry, true
+}
+
+// retainChild implements the parent interface.
+func (d *Directory) retainChild(name string, c FSNode) {
+	d.lock.Lock()
+	entry, ok := d.cachedChild(name)
+	d.lock.Unlock()
+	if !ok || entry != c {
+		// c is no longer the entry under this name (it was unlinked or
+		// uncached), so there is nothing to keep.
+		return
+	}
+	d.retain()
+}
+
+// retain makes every directory from this one up to the root keep a cached
+// reference to its child on the path. It is called after this directory
+// changed without sending the change to its parent, so that the change is
+// read at the parent's next sync even if a flush had dropped this directory
+// from the parent's cache and the caller lets go of it. It must be called
+// without d.lock held.
+func (d *Directory) retain() {
+	d.parent.retainChild(d.name, d)
 }
 
 // childFromDag searches through this directories dag node for a child link
@@ -331,7 +430,7 @@ func (d *Directory) childFromDag(name string) (ipld.Node, error) {
 // childUnsync returns the child under this directory by the given name
 // without locking, useful for operations which already hold a lock
 func (d *Directory) childUnsync(name string) (FSNode, error) {
-	entry, ok := d.entriesCache[name]
+	entry, ok := d.cachedChild(name)
 	if ok {
 		return entry, nil
 	}
@@ -421,6 +520,14 @@ func (d *Directory) MkdirWithOpts(name string, opts ...Option) (*Directory, erro
 }
 
 func (d *Directory) mkdirWithOpts(name string, o options) (*Directory, error) {
+	dirobj, err := d.mkdirLocked(name, o)
+	if err == nil {
+		d.retain()
+	}
+	return dirobj, err
+}
+
+func (d *Directory) mkdirLocked(name string, o options) (*Directory, error) {
 	d.lock.Lock()
 	defer d.lock.Unlock()
 
@@ -458,10 +565,18 @@ func (d *Directory) mkdirWithOpts(name string, o options) (*Directory, error) {
 }
 
 func (d *Directory) Unlink(name string) error {
+	err := d.unlinkLocked(name)
+	if err == nil {
+		d.retain()
+	}
+	return err
+}
+
+func (d *Directory) unlinkLocked(name string) error {
 	d.lock.Lock()
 	defer d.lock.Unlock()
 
-	if child, ok := d.entriesCache[name]; ok {
+	if child, ok := d.cachedChild(name); ok {
 		switch c := child.(type) {
 		case *File:
 			c.unlinked.Store(true)
@@ -487,6 +602,14 @@ func (d *Directory) Flush() error {
 
 // AddChild adds the node 'nd' under this directory giving it the name 'name'
 func (d *Directory) AddChild(name string, nd ipld.Node) error {
+	err := d.addChildLocked(name, nd)
+	if err == nil {
+		d.retain()
+	}
+	return err
+}
+
+func (d *Directory) addChildLocked(name string, nd ipld.Node) error {
 	d.lock.Lock()
 	defer d.lock.Unlock()
 
@@ -527,9 +650,36 @@ func (d *Directory) cacheSync(clean bool) error {
 		}
 	}
 	if clean {
-		d.entriesCache = make(map[string]FSNode)
+		d.dropCache()
 	}
 	return nil
+}
+
+// dropCache empties entriesCache so that entries nobody uses can be garbage
+// collected. Each dropped entry is remembered by weak reference in
+// flushedEntries, see there for why. It must be called with d.lock held and
+// right after the entries were synced, so that none of them holds a change
+// the directory node does not have.
+func (d *Directory) dropCache() {
+	for name, entry := range d.entriesCache {
+		if w, ok := makeWeakFSNode(entry); ok {
+			d.flushedEntries[name] = w
+		}
+	}
+	d.entriesCache = make(map[string]FSNode)
+
+	// Forget the entries whose objects are gone. Looking for them takes time
+	// proportional to the size of the map, so do it once per garbage
+	// collection: no entry dies in between.
+	if d.flushedCanary.Value() != nil {
+		return
+	}
+	for name, w := range d.flushedEntries {
+		if w.value() == nil {
+			delete(d.flushedEntries, name)
+		}
+	}
+	d.flushedCanary = weak.Make(new(gcCanary))
 }
 
 func (d *Directory) Path() string {

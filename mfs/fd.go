@@ -188,9 +188,17 @@ func (fi *fileDescriptor) flushUp(fullSync bool) error {
 
 		// Bubble up the update to the parent, unless the file was
 		// unlinked (see inode.unlinked for details).
-		if fullSync && !fi.inode.unlinked.Load() {
-			if err := parent.updateChildEntry(child{name, nd}); err != nil {
-				return err
+		if !fi.inode.unlinked.Load() {
+			if fullSync {
+				if err := parent.updateChildEntry(child{name, nd}); err != nil {
+					return err
+				}
+			} else {
+				// The parent directory does not learn about the new node
+				// until its next sync. Make sure it still holds this file
+				// by then, even if a flush dropped it from the cache while
+				// the descriptor was open.
+				parent.retainChild(name, fi.inode)
 			}
 		}
 

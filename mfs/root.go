@@ -54,6 +54,13 @@ type parent interface {
 	// this mechanism is in turn repeated until reaching the `Root`.
 	updateChildEntry(c child) error
 
+	// retainChild is called by a child that changed without sending the
+	// change up with updateChildEntry (a directory that got or lost an entry,
+	// a file closed without a full sync). The parent makes sure it holds a
+	// cached reference to that child and asks the same of its own parent, up
+	// to the `Root`. See Directory.flushedEntries.
+	retainChild(name string, c FSNode)
+
 	// getChunker returns the chunker factory for files, or nil for default.
 	getChunker() chunker.SplitterGen
 
@@ -221,6 +228,10 @@ func (kr *Root) GetChunker() chunker.SplitterGen {
 	return kr.chunker
 }
 
+// retainChild implements the parent interface. The root always holds its
+// directory, so there is nothing to do.
+func (kr *Root) retainChild(string, FSNode) {}
+
 // getChunker implements the parent interface.
 func (kr *Root) getChunker() chunker.SplitterGen {
 	return kr.chunker
@@ -254,11 +265,9 @@ func (kr *Root) Flush() error {
 // FlushMemFree flushes the root directory and then uncaches all of its links.
 // This has the effect of clearing out potentially stale references and allows
 // them to be garbage collected.
-// CAUTION: Take care not to ever call this while holding a reference to any
-// child directories. Those directories will be bad references and using them
-// may have unintended racy side effects.
-// A better implemented mfs system (one that does smarter internal caching and
-// refcounting) shouldnt need this method.
+// Child directories and files that are still referenced elsewhere stay
+// usable: a later lookup of the same path returns the same object, and
+// changes made through it are kept (see Directory.flushedEntries).
 // TODO: Review the motivation behind this method once the cache system is
 // refactored.
 func (kr *Root) FlushMemFree(ctx context.Context) error {
