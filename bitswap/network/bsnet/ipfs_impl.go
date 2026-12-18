@@ -61,6 +61,9 @@ func NewFromIpfsHost(host host.Host, opts ...NetOpt) iface.BitSwapNetwork {
 		bitswapNetwork.inboundBudget = semaphore.NewWeighted(s.inboundBudget)
 		bitswapNetwork.inboundBudgetSize = s.inboundBudget
 	}
+	if s.inboundPeerBudget > 0 {
+		bitswapNetwork.inboundPeerBudget = newPeerBudget(s.inboundPeerBudget)
+	}
 
 	return &bitswapNetwork
 }
@@ -100,6 +103,7 @@ type impl struct {
 	maxMessageElements int
 	inboundBudget      *semaphore.Weighted
 	inboundBudgetSize  int64
+	inboundPeerBudget  *peerBudget
 	inboundIdleTimeout time.Duration
 	inboundReserve     InboundReserveFunc
 
@@ -563,8 +567,9 @@ func (bsnet *impl) receiveMessage(s network.Stream, reader msgio.Reader) error {
 		return fmt.Errorf("inbound message of %d bytes: %w", size, msgio.ErrMsgTooLarge)
 	}
 
+	p := s.Conn().RemotePeer()
 	if bsnet.holdsInbound() {
-		release, err := bsnet.admit(size)
+		release, err := bsnet.admit(p, size)
 		if err != nil {
 			return err
 		}
@@ -584,7 +589,6 @@ func (bsnet *impl) receiveMessage(s network.Stream, reader msgio.Reader) error {
 	}
 
 	bsnet.metrics.ResponseSizes.Observe(float64(size))
-	p := s.Conn().RemotePeer()
 	ctx := context.Background()
 	log.Debugf("bitswap net handleNewStream from %s", p)
 	bsnet.connectEvtMgr.OnMessage(p)
@@ -595,45 +599,52 @@ func (bsnet *impl) receiveMessage(s network.Stream, reader msgio.Reader) error {
 	return nil
 }
 
-// holdsInbound reports whether an admitted message holds a share of the
+// holdsInbound reports whether an admitted message holds a share of an
 // inbound budget or a reservation until it has been processed.
 func (bsnet *impl) holdsInbound() bool {
-	return bsnet.inboundBudget != nil || bsnet.inboundReserve != nil
+	return bsnet.inboundPeerBudget != nil || bsnet.inboundBudget != nil || bsnet.inboundReserve != nil
 }
 
-// admit takes the share of the inbound budget for a message of the given size
-// and calls the reserve hook. The returned function releases both.
-func (bsnet *impl) admit(size int) (func(), error) {
+// admit takes the share of the budget of peer p for a message of the given
+// size, then the share of the inbound budget, then calls the reserve hook. The
+// returned function releases them in reverse order.
+func (bsnet *impl) admit(p peer.ID, size int) (func(), error) {
 	ctx, cancel := context.WithTimeout(context.Background(), inboundWaitTimeout)
 	defer cancel()
 
-	var weight int64
-	if bsnet.inboundBudget != nil && size > 0 {
-		weight = min(int64(size), bsnet.inboundBudgetSize)
-		if err := bsnet.inboundBudget.Acquire(ctx, weight); err != nil {
-			return nil, fmt.Errorf("waiting for inbound budget: %w", err)
+	var releases []func()
+	release := func() {
+		for i := len(releases) - 1; i >= 0; i-- {
+			releases[i]()
 		}
-	}
-	releaseBudget := func() {
-		if weight > 0 {
-			bsnet.inboundBudget.Release(weight)
-		}
-	}
-	if bsnet.inboundReserve == nil {
-		return releaseBudget, nil
 	}
 
-	releaseReserve, err := bsnet.inboundReserve(ctx, size)
-	if err != nil {
-		releaseBudget()
-		return nil, fmt.Errorf("reserving inbound message: %w", err)
-	}
-	return func() {
-		if releaseReserve != nil {
-			releaseReserve()
+	if bsnet.inboundPeerBudget != nil && size > 0 {
+		r, err := bsnet.inboundPeerBudget.acquire(ctx, p, int64(size))
+		if err != nil {
+			return nil, fmt.Errorf("waiting for inbound peer budget: %w", err)
 		}
-		releaseBudget()
-	}, nil
+		releases = append(releases, r)
+	}
+	if bsnet.inboundBudget != nil && size > 0 {
+		weight := min(int64(size), bsnet.inboundBudgetSize)
+		if err := bsnet.inboundBudget.Acquire(ctx, weight); err != nil {
+			release()
+			return nil, fmt.Errorf("waiting for inbound budget: %w", err)
+		}
+		releases = append(releases, func() { bsnet.inboundBudget.Release(weight) })
+	}
+	if bsnet.inboundReserve != nil {
+		r, err := bsnet.inboundReserve(ctx, size)
+		if err != nil {
+			release()
+			return nil, fmt.Errorf("reserving inbound message: %w", err)
+		}
+		if r != nil {
+			releases = append(releases, r)
+		}
+	}
+	return release, nil
 }
 
 // setReadDeadline sets the read deadline of s. A failure is logged and

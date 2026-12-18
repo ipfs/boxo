@@ -34,11 +34,13 @@ type pipeStream struct {
 	reset atomic.Bool
 	// deadlineErr, if set, is returned by SetReadDeadline.
 	deadlineErr error
+	// peer is the remote peer, "remote" if empty.
+	peer peer.ID
 }
 
 func (s *pipeStream) Read(b []byte) (int, error) { return s.pipe.Read(b) }
 func (s *pipeStream) Close() error               { return s.pipe.Close() }
-func (s *pipeStream) Conn() network.Conn         { return pipeConn{} }
+func (s *pipeStream) Conn() network.Conn         { return pipeConn{p: s.peer} }
 
 func (s *pipeStream) SetReadDeadline(t time.Time) error {
 	if s.deadlineErr != nil {
@@ -52,9 +54,17 @@ func (s *pipeStream) Reset() error {
 	return s.pipe.Close()
 }
 
-type pipeConn struct{ network.Conn }
+type pipeConn struct {
+	network.Conn
+	p peer.ID
+}
 
-func (pipeConn) RemotePeer() peer.ID { return "remote" }
+func (c pipeConn) RemotePeer() peer.ID {
+	if c.p == "" {
+		return "remote"
+	}
+	return c.p
+}
 
 type inboundReceiver struct {
 	messages chan bsmsg.BitSwapMessage
@@ -400,6 +410,65 @@ func TestInboundBudgetSmallBehindLarge(t *testing.T) {
 		require.True(t, sB.reset.Load(), "the head of the queue must give up at the wait limit")
 		require.False(t, sC.reset.Load(), "a message behind it must not time out first")
 		require.EqualValues(t, 2, r.received.Load())
+	})
+}
+
+func TestInboundPeerBudgetIsolatesPeers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n, r := newInboundNet(1, WithInboundPeerBudget(1000), WithInboundBudget(10_000))
+
+		// Peer A declares three messages and sends none of them. The first
+		// takes A's budget, the other two wait for it.
+		var streamsA []*pipeStream
+		for range 3 {
+			s, remote, _ := startStream(t, n, &pipeStream{peer: "A"})
+			send(remote, binary.AppendUvarint(nil, 900))
+			streamsA = append(streamsA, s)
+		}
+		synctest.Wait()
+		require.True(t, n.inboundBudget.TryAcquire(10_000-900), "messages waiting for A's budget must not hold the shared one")
+		n.inboundBudget.Release(10_000 - 900)
+
+		// Peer B is not affected.
+		_, remoteB, _ := startStream(t, n, &pipeStream{peer: "B"})
+		send(remoteB, wantMessage(t, 1))
+		<-r.messages
+
+		// A's waiting messages give up at the wait limit, its stalled one at
+		// its body deadline.
+		time.Sleep(max(inboundWaitTimeout, sendTimeout(900)) + time.Second)
+		synctest.Wait()
+		for _, s := range streamsA {
+			require.True(t, s.reset.Load())
+		}
+		n.inboundPeerBudget.mu.Lock()
+		defer n.inboundPeerBudget.mu.Unlock()
+		require.Empty(t, n.inboundPeerBudget.peers, "a peer's budget must be removed once it is unused")
+	})
+}
+
+func TestInboundPeerBudgetAlone(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n, r := newInboundNet(0, WithInboundPeerBudget(1000))
+		sA1, remoteA1, _ := startStream(t, n, &pipeStream{peer: "A"})
+		sA2, remoteA2, _ := startStream(t, n, &pipeStream{peer: "A"})
+
+		send(remoteA1, blockMessage(t, 600))
+		synctest.Wait()
+		require.EqualValues(t, 1, r.received.Load())
+
+		// A's second message does not fit in A's budget while the first one
+		// is processed.
+		send(remoteA2, blockMessage(t, 600))
+		synctest.Wait()
+		require.EqualValues(t, 1, r.received.Load())
+
+		<-r.messages
+		synctest.Wait()
+		require.EqualValues(t, 2, r.received.Load(), "A's second message must pass once A's budget is free")
+		<-r.messages
+		require.False(t, sA1.reset.Load())
+		require.False(t, sA2.reset.Load())
 	})
 }
 

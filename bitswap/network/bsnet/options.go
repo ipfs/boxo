@@ -21,6 +21,11 @@ const DefaultMaxMessageElements = defaults.MaxMessageElements
 // it.
 const DefaultInboundBudget = 64 << 20
 
+// DefaultInboundPeerBudget is the per-peer inbound budget, in wire bytes, that
+// boxo recommends for [WithInboundPeerBudget]: two messages of the largest
+// default size. It is not applied unless a caller passes it.
+const DefaultInboundPeerBudget = 8 << 20
+
 // InboundMemoryFactor is the measured upper bound of bytes allocated while
 // decoding one inbound message, per wire byte, with no element limit. Divide a
 // memory target by it to get a wire budget for [WithInboundBudget]. It is a
@@ -40,6 +45,7 @@ type Settings struct {
 	maxMessageSize     int
 	maxMessageElements int
 	inboundBudget      int64
+	inboundPeerBudget  int64
 	inboundIdleTimeout time.Duration
 	inboundReserve     InboundReserveFunc
 }
@@ -101,6 +107,20 @@ func WithInboundBudget(n int64) NetOpt {
 	}
 }
 
+// WithInboundPeerBudget sets how many wire bytes of inbound messages each peer
+// may have read and processed at once, across its streams. A message waits up
+// to 10 seconds until enough of the budget of its peer is free, otherwise its
+// stream is reset. A message larger than the budget takes all of it. The share
+// of the peer is taken before the share of [WithInboundBudget], so a peer that
+// waits for its own budget does not hold the shared one. Zero or a negative
+// value means no budget, which is the default. [DefaultInboundPeerBudget] is the
+// recommended value.
+func WithInboundPeerBudget(n int64) NetOpt {
+	return func(settings *Settings) {
+		settings.inboundPeerBudget = n
+	}
+}
+
 // WithInboundIdleTimeout resets an inbound stream when the peer starts no new
 // message within d. While a message is read, its body has a deadline of its
 // own based on its size. Zero or a negative value means no timeout, which is
@@ -123,8 +143,9 @@ func WithInboundIdleTimeout(d time.Duration) NetOpt {
 type InboundReserveFunc func(ctx context.Context, size int) (release func(), err error)
 
 // WithInboundReserve sets a function called for every admitted inbound
-// message. When [WithInboundBudget] is also set, the function is called after
-// the message has taken its share of the budget. The default is nil.
+// message. When [WithInboundPeerBudget] or [WithInboundBudget] is also set, the
+// function is called after the message has taken its share of the budgets. The
+// default is nil.
 func WithInboundReserve(f InboundReserveFunc) NetOpt {
 	return func(settings *Settings) {
 		settings.inboundReserve = f
