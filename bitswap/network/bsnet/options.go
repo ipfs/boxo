@@ -6,6 +6,7 @@ import (
 
 	"github.com/ipfs/boxo/bitswap/internal/defaults"
 	"github.com/ipfs/boxo/bitswap/network"
+	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/protocol"
 )
 
@@ -132,7 +133,8 @@ func WithInboundIdleTimeout(d time.Duration) NetOpt {
 }
 
 // InboundReserveFunc is called for every inbound message the network admits,
-// with the size the peer declared, before the message is read. It lets an
+// with the peer that sends it and the size it declared, before the message is
+// read. It lets an
 // application account for the memory the message will use. ctx ends at the
 // deadline for admitting the message, 10 seconds after the network starts to
 // admit it, so the function may wait for resources until then; ctx is not
@@ -140,7 +142,7 @@ func WithInboundIdleTimeout(d time.Duration) NetOpt {
 // deadline based on its size. An error resets the
 // stream. Otherwise release, if not nil, is called once after the receivers
 // have processed the message or after reading or decoding it failed.
-type InboundReserveFunc func(ctx context.Context, size int) (release func(), err error)
+type InboundReserveFunc func(ctx context.Context, p peer.ID, size int) (release func(), err error)
 
 // WithInboundReserve sets a function called for every admitted inbound
 // message. When [WithInboundPeerBudget] or [WithInboundBudget] is also set, the

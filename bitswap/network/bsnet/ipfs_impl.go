@@ -635,7 +635,7 @@ func (bsnet *impl) admit(p peer.ID, size int) (func(), error) {
 		releases = append(releases, func() { bsnet.inboundBudget.Release(weight) })
 	}
 	if bsnet.inboundReserve != nil {
-		r, err := bsnet.inboundReserve(ctx, size)
+		r, err := bsnet.inboundReserve(ctx, p, size)
 		if err != nil {
 			release()
 			return nil, fmt.Errorf("reserving inbound message: %w", err)

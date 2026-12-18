@@ -616,14 +616,16 @@ func TestInboundNoTimeoutByDefault(t *testing.T) {
 // reserveRecorder is an InboundReserveFunc that records its calls.
 type reserveRecorder struct {
 	mu       sync.Mutex
+	peers    []peer.ID
 	sizes    []int
 	released int
 	err      error
 }
 
-func (r *reserveRecorder) reserve(_ context.Context, size int) (func(), error) {
+func (r *reserveRecorder) reserve(_ context.Context, p peer.ID, size int) (func(), error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.peers = append(r.peers, p)
 	r.sizes = append(r.sizes, size)
 	if r.err != nil {
 		return nil, r.err
@@ -668,6 +670,21 @@ func TestInboundReserve(t *testing.T) {
 		sizes, released = rec.state()
 		require.Equal(t, []int{frameLen(first), frameLen(second)}, sizes)
 		require.Equal(t, 2, released)
+	})
+}
+
+func TestInboundReservePeer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var rec reserveRecorder
+		n, r := newInboundNet(1, WithInboundReserve(rec.reserve))
+		_, remote, _ := startStream(t, n, &pipeStream{peer: "A"})
+
+		send(remote, wantMessage(t, 1))
+		<-r.messages
+
+		rec.mu.Lock()
+		defer rec.mu.Unlock()
+		require.Equal(t, []peer.ID{"A"}, rec.peers, "the hook must receive the peer that sends the message")
 	})
 }
 
