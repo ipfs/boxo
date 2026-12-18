@@ -484,6 +484,49 @@ func TestInboundPeerBudgetIsolatesPeers(t *testing.T) {
 	})
 }
 
+func TestInboundPeerBudgetWaitDoesNotShortenSharedWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const peerBudget, budget = 1000, 3000
+		n, r := newInboundNet(0, WithInboundPeerBudget(peerBudget), WithInboundBudget(budget))
+
+		// H holds most of the shared budget while it is processed.
+		_, remoteH, _ := startStream(t, n, &pipeStream{peer: "H"})
+		frameH := blockMessage(t, 2090)
+		send(remoteH, frameH)
+		synctest.Wait()
+		require.EqualValues(t, 1, r.received.Load())
+
+		// X1 takes most of X's budget and stalls until its body deadline.
+		const sizeX1 = 800
+		_, remoteX1, _ := startStream(t, n, &pipeStream{peer: "X"})
+		send(remoteX1, binary.AppendUvarint(nil, sizeX1))
+		synctest.Wait()
+
+		// X2 waits for X's budget.
+		time.Sleep(time.Second)
+		sX2, remoteX2, _ := startStream(t, n, &pipeStream{peer: "X"})
+		frameX2 := blockMessage(t, 290)
+		send(remoteX2, frameX2)
+
+		// Z waits at the head of the shared queue.
+		time.Sleep(4 * time.Second)
+		sZ, remoteZ, _ := startStream(t, n, &pipeStream{peer: "Z"})
+		send(remoteZ, binary.AppendUvarint(nil, peerBudget))
+		synctest.Wait()
+
+		// X1 is reset, X2 gets X's budget and queues behind Z although the
+		// shared budget has room for it. It must keep a full wait there, so
+		// Z gives up first and X2 gets in.
+		require.Less(t, frameLen(frameX2), budget-frameLen(frameH))
+		require.Greater(t, peerBudget, budget-frameLen(frameH))
+		time.Sleep(sendTimeout(sizeX1) - 5*time.Second + inboundWaitTimeout + time.Second)
+		synctest.Wait()
+		require.True(t, sZ.reset.Load(), "the head of the shared queue must give up first")
+		require.False(t, sX2.reset.Load(), "a message must not lose its shared wait while it waited for its peer")
+		require.EqualValues(t, 2, r.received.Load())
+	})
+}
+
 func TestInboundPeerBudgetAlone(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n, r := newInboundNet(0, WithInboundPeerBudget(1000))

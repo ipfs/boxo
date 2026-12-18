@@ -551,10 +551,12 @@ func (bsnet *impl) handleNewStream(s network.Stream) {
 // inbound idle timeout.
 var errInboundIdle = errors.New("inbound stream idle")
 
-// inboundWaitTimeout is how long an inbound message may wait for the inbound
-// budget and the reserve hook. It is the same for every size, so the message
-// at the head of the budget queue always gives up before the ones behind it.
-// It is also shorter than the time boxo senders wait before they retry.
+// inboundWaitTimeout is how long an inbound message may wait in each budget
+// queue: once for the budget of its peer, then once for the shared budget and
+// the reserve hook. It is the same for every size and starts when the message
+// joins the queue, so the message at the head of a queue always gives up
+// before the ones behind it. The two waits together are shorter than the time
+// boxo senders wait before they retry.
 const inboundWaitTimeout = 10 * time.Second
 
 // receiveMessage reads one message from the stream and hands it to the
@@ -624,9 +626,6 @@ func (bsnet *impl) holdsInbound() bool {
 // size, then the share of the inbound budget, then calls the reserve hook. The
 // returned function releases them in reverse order.
 func (bsnet *impl) admit(p peer.ID, size int) (func(), error) {
-	ctx, cancel := context.WithTimeout(context.Background(), inboundWaitTimeout)
-	defer cancel()
-
 	var releases []func()
 	release := func() {
 		for i := len(releases) - 1; i >= 0; i-- {
@@ -635,12 +634,19 @@ func (bsnet *impl) admit(p peer.ID, size int) (func(), error) {
 	}
 
 	if bsnet.inboundPeerBudget != nil && size > 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), inboundWaitTimeout)
 		r, err := bsnet.inboundPeerBudget.acquire(ctx, p, int64(size))
+		cancel()
 		if err != nil {
 			return nil, fmt.Errorf("waiting for inbound peer budget: %w", err)
 		}
 		releases = append(releases, r)
 	}
+
+	// A fresh wait: a message that waited for the budget of its peer must not
+	// join the shared queue with less time than the messages already in it.
+	ctx, cancel := context.WithTimeout(context.Background(), inboundWaitTimeout)
+	defer cancel()
 	if bsnet.inboundBudget != nil && size > 0 {
 		weight := min(int64(size), bsnet.inboundBudgetSize)
 		if err := bsnet.inboundBudget.Acquire(ctx, weight); err != nil {

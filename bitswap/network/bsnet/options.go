@@ -145,14 +145,13 @@ func WithInboundIdleTimeout(d time.Duration) NetOpt {
 
 // InboundReserveFunc is called for every inbound message the network admits,
 // with the peer that sends it and the size it declared, before the message is
-// read. It lets an
-// application account for the memory the message will use. ctx ends at the
-// deadline for admitting the message, 10 seconds after the network starts to
-// admit it, so the function may wait for resources until then; ctx is not
-// valid after the function returns. While the message is read, its body has a
-// deadline based on its size. An error resets the
-// stream. Otherwise release, if not nil, is called once after the receivers
-// have processed the message or after reading or decoding it failed.
+// read. It lets an application account for the memory the message will use.
+// ctx ends at the deadline for admitting the message, at most 10 seconds after
+// the function is called, so the function may wait for resources until then;
+// ctx is not valid after the function returns. While the message is read, its
+// body has a deadline based on its size. An error resets the stream.
+// Otherwise release, if not nil, is called once after the receivers have
+// processed the message or after reading or decoding it failed.
 type InboundReserveFunc func(ctx context.Context, p peer.ID, size int) (release func(), err error)
 
 // WithInboundReserve sets a function called for every admitted inbound
