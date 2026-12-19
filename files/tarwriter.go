@@ -66,8 +66,11 @@ func validateTarFilePath(baseDir, fpath string) bool {
 	// If we have a non-empty baseDir, check if the filepath starts with baseDir.
 	// If not, we can exclude it immediately. For 'ipfs get' and for the gateway,
 	// the baseDir would be '{cid}.tar'.
-	if baseDir != "" && !strings.HasPrefix(path.Clean(fpath), baseDir) {
-		return false
+	if baseDir != "" {
+		baseDir = path.Clean(baseDir)
+		if fpath != baseDir && !strings.HasPrefix(fpath, strings.TrimSuffix(baseDir, "/")+"/") {
+			return false
+		}
 	}
 
 	// Otherwise, check if the path starts with '..' which would make it fall
