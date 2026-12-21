@@ -36,6 +36,9 @@ const (
 
 	// DefaultRecordLifetime is the default lifetime for IPNS records
 	DefaultRecordLifetime = ipns.DefaultRecordLifetime
+
+	// DefaultRepublishEntryTimeout is the default per-key timeout for a single IPNS republish attempt.
+	DefaultRepublishEntryTimeout = 5 * time.Minute
 )
 
 // Republisher facilitates the regular publishing of all the IPNS records
@@ -47,6 +50,9 @@ type Republisher struct {
 	ks   keystore.Keystore
 
 	Interval time.Duration
+
+	// EntryTimeout bounds each per-key republish attempt. Zero uses [DefaultRepublishEntryTimeout].
+	EntryTimeout time.Duration
 
 	// how long records that are republished should be valid for
 	RecordLifetime time.Duration
@@ -87,7 +93,7 @@ func (rp *Republisher) run(ctx context.Context) {
 			timer.Reset(rp.Interval)
 			err := rp.republishEntries(ctx)
 			if err != nil {
-				log.Info("republisher failed to republish: ", err)
+				log.Error("republisher failed to republish: ", err)
 				if FailureRetryInterval < rp.Interval {
 					timer.Reset(FailureRetryInterval)
 				}
@@ -99,42 +105,89 @@ func (rp *Republisher) run(ctx context.Context) {
 }
 
 func (rp *Republisher) republishEntries(ctx context.Context) error {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
 	ctx, span := startSpan(ctx, "Republisher.RepublishEntries")
 	defer span.End()
+
+	keyCount := 1
+	var keyNames []string
+	var listErr error
+	if rp.ks != nil {
+		keyNames, listErr = rp.ks.List()
+		if listErr == nil {
+			keyCount += len(keyNames)
+		}
+	}
+
+	entryTimeout := rp.republishEntryTimeout()
+	ctx, cancel := context.WithTimeout(ctx, entryTimeout*time.Duration(keyCount))
+	defer cancel()
+
+	var errs []error
 
 	// TODO: Use rp.ipns.ListPublished(). We can't currently *do* that
 	// because:
 	// 1. There's no way to get keys from the keystore by ID.
 	// 2. We don't actually have access to the IPNS publisher.
-	err := rp.republishEntry(ctx, rp.self)
-	if err != nil {
-		return err
+	if err := rp.republishEntry(ctx, rp.self); err != nil {
+		logRepublishFailure(rp.self, "", err)
+		errs = append(errs, err)
 	}
 
-	if rp.ks != nil {
-		keyNames, err := rp.ks.List()
+	if listErr != nil {
+		return errors.Join(append(errs, listErr)...)
+	}
+
+	for _, name := range keyNames {
+		priv, err := rp.ks.Get(name)
 		if err != nil {
-			return err
+			log.Errorf("republisher failed to load keystore key %q: %s", name, err)
+			errs = append(errs, err)
+			continue
 		}
-		for _, name := range keyNames {
-			priv, err := rp.ks.Get(name)
-			if err != nil {
-				return err
-			}
-			err = rp.republishEntry(ctx, priv)
-			if err != nil {
-				return err
-			}
-
+		if err := rp.republishEntry(ctx, priv); err != nil {
+			logRepublishFailure(priv, name, err)
+			errs = append(errs, err)
 		}
 	}
 
-	return nil
+	return errors.Join(errs...)
+}
+
+func logRepublishFailure(priv ic.PrivKey, keyName string, err error) {
+	if id, idErr := peer.IDFromPrivateKey(priv); idErr == nil {
+		log.Errorf("republisher failed to republish entry for %s: %s", id, err)
+		return
+	}
+	if keyName != "" {
+		log.Errorf("republisher failed to republish entry for key %q: %s", keyName, err)
+		return
+	}
+	log.Errorf("republisher failed to republish entry: %s", err)
 }
 
 func (rp *Republisher) republishEntry(ctx context.Context, priv ic.PrivKey) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	entryTimeout := rp.republishEntryTimeout()
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return context.DeadlineExceeded
+		}
+		if entryTimeout > remaining {
+			entryTimeout = remaining
+		}
+	}
+
+	var cancel context.CancelFunc
+	ctx, cancel = context.WithTimeout(ctx, entryTimeout)
+	defer cancel()
+
 	ctx, span := startSpan(ctx, "Republisher.RepublishEntry")
 	defer span.End()
 	id, err := peer.IDFromPrivateKey(priv)
@@ -190,6 +243,13 @@ func (rp *Republisher) getLastIPNSRecord(ctx context.Context, name ipns.Name) (*
 	}
 
 	return ipns.UnmarshalRecord(val)
+}
+
+func (rp *Republisher) republishEntryTimeout() time.Duration {
+	if rp.EntryTimeout > 0 {
+		return rp.EntryTimeout
+	}
+	return DefaultRepublishEntryTimeout
 }
 
 var tracer = otel.Tracer("boxo/namesys/republisher")

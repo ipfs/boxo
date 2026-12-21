@@ -24,6 +24,8 @@ The following emojis are used to highlight certain changes:
 
 ### Fixed
 
+- `namesys/republisher`: a hung or failed republish of one IPNS key no longer blocks refresh of the others; per-key publish attempts are time-bounded, with an overall cycle cap derived from that budget and the number of keys, not from the rebroadcast interval.
+
 ### Security
 
 ## [v0.43.0]
