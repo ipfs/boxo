@@ -1021,7 +1021,7 @@ func (d *HAMTDirectory) AddChild(ctx context.Context, name string, nd ipld.Node)
 	}
 
 	if oldChild != nil {
-		d.removeFromSizeChange(oldChild.Name, oldChild.Cid)
+		d.removeFromSizeChange(name, oldChild.Cid)
 	}
 	d.addToSizeChange(name, nd.Cid())
 	if oldChild == nil {
@@ -1064,7 +1064,7 @@ func (d *HAMTDirectory) RemoveChild(ctx context.Context, name string) error {
 	}
 
 	if oldChild != nil {
-		d.removeFromSizeChange(oldChild.Name, oldChild.Cid)
+		d.removeFromSizeChange(name, oldChild.Cid)
 		d.totalLinks--
 	}
 
@@ -1161,20 +1161,21 @@ func (d *HAMTDirectory) needsToSwitchToBasicDir(ctx context.Context, name string
 
 	operationSizeChange := 0
 	if entryToRemove != nil {
-		operationSizeChange -= d.linkSizeFor(entryToRemove)
+		operationSizeChange -= d.linkSizeFor(name, entryToRemove)
 	}
 	if nodeToAdd != nil {
 		link, err := ipld.MakeLink(nodeToAdd)
 		if err != nil {
 			return false, err
 		}
-		operationSizeChange += d.linkSizeFor(link)
+		operationSizeChange += d.linkSizeFor(name, link)
 	}
 
 	// We must switch if size and maxlinks are below threshold
 	canSwitchSize := false
-	// Directory size reduced, perhaps below limit.
-	if d.sizeChange+operationSizeChange < 0 {
+	// Only a shrinking operation can bring the directory below the threshold.
+	// Earlier removals alone should not trigger a walk on every overwrite.
+	if operationSizeChange < 0 && d.sizeChange+operationSizeChange < 0 {
 		canSwitchSize, err = d.sizeBelowThreshold(ctx, operationSizeChange)
 		if err != nil {
 			return false, err
@@ -1184,13 +1185,14 @@ func (d *HAMTDirectory) needsToSwitchToBasicDir(ctx context.Context, name string
 	return canSwitchSize && canSwitchMaxLinks, nil
 }
 
-// linkSizeFor returns the size contribution of a link based on the current estimation mode.
-func (d *HAMTDirectory) linkSizeFor(link *ipld.Link) int {
+// Measure the name as it would appear in a basic directory. A HAMT link can
+// include a shard prefix, while a new link from MakeLink has no name yet.
+func (d *HAMTDirectory) linkSizeFor(name string, link *ipld.Link) int {
 	switch d.GetSizeEstimationMode() {
 	case SizeEstimationBlock:
-		return linkSerializedSize(link.Name, link.Cid, link.Size)
+		return linkSerializedSize(name, link.Cid, link.Size)
 	default:
-		return linksize.LinkSizeFunction(link.Name, link.Cid)
+		return linksize.LinkSizeFunction(name, link.Cid)
 	}
 }
 
@@ -1230,7 +1232,7 @@ func (d *HAMTDirectory) sizeBelowThreshold(ctx context.Context, sizeChange int) 
 			break
 		}
 
-		partialSize += d.linkSizeFor(linkResult.Link)
+		partialSize += d.linkSizeFor(linkResult.Link.Name, linkResult.Link)
 		// Check if size exceeds threshold (> not >=, matching upgrade logic).
 		// Early exit: no need to enumerate more links once we know we're above.
 		if partialSize+sizeChange > shardingSize {
@@ -1350,6 +1352,9 @@ func (d *DynamicDirectory) AddChild(ctx context.Context, name string, nd ipld.No
 	if err != nil {
 		return err
 	}
+	// Measure changes from the first sharded state, just as on reload.
+	// Removing the entry that triggered sharding can then undo the switch.
+	hamtDir.sizeChange = 0
 	d.Directory = hamtDir
 	return nil
 }
