@@ -24,6 +24,8 @@ The following emojis are used to highlight certain changes:
 
 ### Fixed
 
+- `ipld/unixfs/io`: avoid scanning unrelated shards when replacing a directory entry with a link of the same size. [#1226](https://github.com/ipfs/boxo/issues/1226)
+
 ### Security
 
 ## [v0.43.0]

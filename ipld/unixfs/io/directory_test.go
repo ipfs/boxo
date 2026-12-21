@@ -121,6 +121,89 @@ func TestHAMTDirectory_sizeChange(t *testing.T) {
 	})
 }
 
+func TestHAMTSizeChangeExcludesShardPrefix(t *testing.T) {
+	dir, err := NewHAMTDirectory(mdtest.Mock(), 0)
+	require.NoError(t, err)
+	require.NoError(t, dir.AddChild(t.Context(), "file", ft.EmptyFileNode()))
+	require.NoError(t, dir.AddChild(t.Context(), "file", ft.EmptyFileNode()))
+	require.NoError(t, dir.RemoveChild(t.Context(), "file"))
+	assert.Zero(t, dir.sizeChange)
+}
+
+func TestHAMTReplacementSkipsShardWalk(t *testing.T) {
+	ctx := t.Context()
+	for _, tc := range []struct {
+		name string
+		mode SizeEstimationMode
+	}{
+		{"links", SizeEstimationLinks},
+		{"block", SizeEstimationBlock},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newCountGetsDS(blockstore.NewBlockstore(dssync.MutexWrap(ds.NewMapDatastore())))
+			dag := mdag.NewDAGService(bsrv.New(store, offline.Exchange(store)))
+			original, err := NewHAMTDirectory(dag, 0, WithMaxHAMTFanout(16))
+			require.NoError(t, err)
+			child := mdag.NewRawNode([]byte("a"))
+			for i := range 256 {
+				require.NoError(t, original.AddChild(ctx, strconv.Itoa(i), child))
+			}
+
+			// Reload so only the path to the entry we look up is cached.
+			root, err := original.GetNode()
+			require.NoError(t, err)
+			hamt, err := NewHAMTDirectoryFromNode(dag, root)
+			require.NoError(t, err)
+			dir := &DynamicDirectory{hamt}
+			dir.SetSizeEstimationMode(tc.mode)
+			dir.SetHAMTShardingSize(4096)
+			_, err = dir.Find(ctx, "42")
+			require.NoError(t, err)
+			before := store.uniqueCidsFetched()
+
+			// The second overwrite also exercises the accumulated size change.
+			replacement := mdag.NewRawNode([]byte("b"))
+			require.NoError(t, dir.AddChild(ctx, "42", replacement))
+			require.NoError(t, dir.AddChild(ctx, "42", child))
+			assert.Equal(t, before, store.uniqueCidsFetched(), "same-size overwrites should not read unrelated shards")
+			restored, err := dir.GetNode()
+			require.NoError(t, err)
+			assert.Equal(t, root.Cid(), restored.Cid())
+
+			// Remove directly on the HAMT so the size delta is negative without
+			// warming unrelated shards through a threshold check.
+			require.NoError(t, hamt.RemoveChild(ctx, "43"))
+			before = store.uniqueCidsFetched()
+			require.NoError(t, dir.AddChild(ctx, "42", replacement))
+			assert.Equal(t, before, store.uniqueCidsFetched(), "an earlier removal should not force a walk")
+			got, err := dir.Find(ctx, "42")
+			require.NoError(t, err)
+			assert.Equal(t, replacement.Cid(), got.Cid())
+		})
+	}
+}
+
+func TestHAMTReplacementShrinksBlock(t *testing.T) {
+	ctx := t.Context()
+	dir, err := NewDirectory(mdtest.Mock(), WithSizeEstimationMode(SizeEstimationBlock))
+	require.NoError(t, err)
+
+	// At 128 bytes Tsize needs one more byte, even though the CID length is unchanged.
+	smaller := mdag.NewRawNode(make([]byte, 127))
+	larger := mdag.NewRawNode(make([]byte, 128))
+	require.NoError(t, dir.AddChild(ctx, "file", smaller))
+	root, err := dir.GetNode()
+	require.NoError(t, err)
+	dir.SetHAMTShardingSize(len(root.RawData()))
+
+	require.NoError(t, dir.AddChild(ctx, "file", larger))
+	checkHAMTDirectory(t, dir, "the block is one byte over the threshold")
+	require.NoError(t, dir.AddChild(ctx, "file", larger))
+	checkHAMTDirectory(t, dir, "an equal-size overwrite must keep the directory sharded")
+	require.NoError(t, dir.AddChild(ctx, "file", smaller))
+	checkBasicDirectory(t, dir, "the smaller block now fits exactly")
+}
+
 func fullSizeEnumeration(dir Directory) int {
 	size := 0
 	dir.ForEachLink(context.Background(), func(l *ipld.Link) error {
