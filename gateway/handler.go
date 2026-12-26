@@ -383,8 +383,12 @@ func (i *handler) isDeserializedResponsePossible(r *http.Request) bool {
 
 	// If a reverse-proxy passed explicit hostname override
 	// in the X-Forwarded-Host header, it takes precedence above everything else.
-	if xHost := r.Header.Get("X-Forwarded-Host"); xHost != "" {
-		host = xHost
+	// Operators who expose the gateway without a trusted proxy can turn this
+	// off with Config.DisableForwardedHeaders.
+	if !i.config.DisableForwardedHeaders {
+		if xHost := r.Header.Get("X-Forwarded-Host"); xHost != "" {
+			host = xHost
+		}
 	}
 
 	// If the gateway is defined, return whatever is set.

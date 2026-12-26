@@ -16,6 +16,8 @@ The following emojis are used to highlight certain changes:
 
 ### Added
 
+- `gateway`: `Config.DisableForwardedHeaders` lets an operator ignore client-supplied `X-Forwarded-Host` and `X-Forwarded-Proto`. The default still honours both headers, so reverse-proxy deployments keep selecting `PublicGateways` rules and HTTPS redirects from those headers. Set the flag when clients can reach the gateway without a trusted proxy. [#1225](https://github.com/ipfs/boxo/issues/1225)
+
 ### Changed
 
 - upgrade to `go-libp2p` [v0.50.0](https://github.com/libp2p/go-libp2p/releases/tag/v0.50.0)

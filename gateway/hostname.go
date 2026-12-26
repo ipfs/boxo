@@ -43,12 +43,11 @@ func NewHostnameHandler(c Config, backend IPFSBackend, next http.Handler) http.H
 		// and the paths that they serve "gateway" content on.
 		// That way, we can use DNSLink for everything else.
 
-		// Support X-Forwarded-Host if added by a reverse proxy
+		// Support X-Forwarded-Host if added by a reverse proxy, unless the
+		// operator disabled forwarded headers for a gateway that clients can
+		// reach directly.
 		// https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/X-Forwarded-Host
-		host := r.Host
-		if xHost := r.Header.Get("X-Forwarded-Host"); xHost != "" {
-			host = xHost
-		}
+		host := hostnameFromRequest(c, r)
 
 		// HTTP Host & Path check: is this one of our  "known gateways"?
 		if gw, ok := gateways.isKnownHostname(host); ok {
@@ -64,7 +63,7 @@ func NewHostnameHandler(c Config, backend IPFSBackend, next http.Handler) http.H
 					// Yes, redirect if applicable
 					// Example: dweb.link/ipfs/{cid} → {cid}.ipfs.dweb.link
 					useInlinedDNSLink := gw.InlineDNSLink
-					newURL, err := toSubdomainURL(host, r.URL.Path, r, useInlinedDNSLink, backend)
+					newURL, err := toSubdomainURL(host, r.URL.Path, r, useInlinedDNSLink, backend, c)
 					if err != nil {
 						webError(w, r, &c, err, http.StatusBadRequest)
 						return
@@ -125,7 +124,7 @@ func NewHostnameHandler(c Config, backend IPFSBackend, next http.Handler) http.H
 				}
 				if !strings.HasPrefix(r.Host, dnsCID) {
 					dnsPrefix := "/" + ns + "/" + dnsCID
-					newURL, err := toSubdomainURL(gwHostname, dnsPrefix+r.URL.Path, r, useInlinedDNSLink, backend)
+					newURL, err := toSubdomainURL(gwHostname, dnsPrefix+r.URL.Path, r, useInlinedDNSLink, backend, c)
 					if err != nil {
 						webError(w, r, &c, err, http.StatusBadRequest)
 						return
@@ -141,7 +140,7 @@ func NewHostnameHandler(c Config, backend IPFSBackend, next http.Handler) http.H
 				// Do we need to fix multicodec in PeerID represented as CIDv1?
 				if isPeerIDNamespace(ns) {
 					if rootCID.Type() != cid.Libp2pKey {
-						newURL, err := toSubdomainURL(gwHostname, pathPrefix+r.URL.Path, r, useInlinedDNSLink, backend)
+						newURL, err := toSubdomainURL(gwHostname, pathPrefix+r.URL.Path, r, useInlinedDNSLink, backend, c)
 						if err != nil {
 							webError(w, r, &c, err, http.StatusBadRequest)
 							return
@@ -314,13 +313,32 @@ func toDNSLabel(rootID string, rootCID cid.Cid) (dnsCID string, err error) {
 	return "", fmt.Errorf("CID incompatible with DNS label length limit of 63: %s", rootID)
 }
 
+// hostnameFromRequest returns the hostname used for PublicGateways matching,
+// subdomain routing, and DNSLink. X-Forwarded-Host overrides Host unless the
+// operator set [Config.DisableForwardedHeaders].
+func hostnameFromRequest(c Config, r *http.Request) string {
+	if !c.DisableForwardedHeaders {
+		if xHost := r.Header.Get("X-Forwarded-Host"); xHost != "" {
+			return xHost
+		}
+	}
+	return r.Host
+}
+
 // Returns true if HTTP request involves TLS certificate.
 // See https://github.com/ipfs/in-web-browsers/issues/169 to understand how it
 // impacts DNSLink websites on public gateways.
 func isHTTPSRequest(r *http.Request) bool {
+	return isHTTPSRequestWithConfig(Config{}, r)
+}
+
+func isHTTPSRequestWithConfig(c Config, r *http.Request) bool {
 	// X-Forwarded-Proto if added by a reverse proxy
 	// https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/X-Forwarded-Proto
-	xproto := r.Header.Get("X-Forwarded-Proto")
+	xproto := ""
+	if !c.DisableForwardedHeaders {
+		xproto = r.Header.Get("X-Forwarded-Proto")
+	}
 	// Is request a native TLS (not used atm, but future-proofing)
 	// or a proxied HTTPS (eg. Kubo behind nginx at a public gw)?
 	return r.URL.Scheme == "https" || xproto == "https"
@@ -384,11 +402,11 @@ func UninlineDNSLink(dnsLabel string) (fqdn string) {
 }
 
 // Converts a hostname/path to a subdomain-based URL, if applicable.
-func toSubdomainURL(hostname, path string, r *http.Request, inlineDNSLink bool, backend IPFSBackend) (redirURL string, err error) {
+func toSubdomainURL(hostname, path string, r *http.Request, inlineDNSLink bool, backend IPFSBackend, c Config) (redirURL string, err error) {
 	var ns, rootID, rest string
 
 	parts := strings.SplitN(path, "/", 4)
-	isHTTPS := isHTTPSRequest(r)
+	isHTTPS := isHTTPSRequestWithConfig(c, r)
 
 	switch len(parts) {
 	case 4:
