@@ -74,6 +74,25 @@ type Config struct {
 	// overridden per FQDN in PublicGateways. To be used with WithHostname.
 	NoDNSLink bool
 
+	// DisableForwardedHeaders makes the gateway ignore the `X-Forwarded-Host`
+	// and `X-Forwarded-Proto` request headers.
+	//
+	// The zero value keeps the historical behaviour: both headers are honoured.
+	// That is required when the gateway sits behind a reverse proxy that
+	// terminates TLS and forwards the public hostname. The [Subdomain Gateway]
+	// specification lists both headers as optional request headers for that
+	// deployment, and reverse-proxy setups such as Kubo's documented nginx
+	// recipe depend on them.
+	//
+	// Set this to true when clients can reach the gateway without a trusted
+	// proxy. A client that can set the headers itself can otherwise choose
+	// which [PublicGateways] entry applies, including the global defaults, and
+	// can change HTTPS redirect and DNSLink-inlining behaviour. See
+	// https://github.com/ipfs/boxo/issues/1225.
+	//
+	// [Subdomain Gateway]: https://specs.ipfs.tech/http-gateways/subdomain-gateway/
+	DisableForwardedHeaders bool
+
 	// DisableHTMLErrors disables pretty HTML pages when an error occurs. Instead, a `text/plain`
 	// page will be sent with the raw error message. This can be useful if this gateway
 	// is being proxied by other service, which wants to use the error message.

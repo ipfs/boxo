@@ -68,7 +68,7 @@ func TestToSubdomainURL(t *testing.T) {
 	} {
 		testName := fmt.Sprintf("%s, %v, %s", test.gwHostname, test.inlineDNSLink, test.path)
 		t.Run(testName, func(t *testing.T) {
-			url, err := toSubdomainURL(test.gwHostname, test.path, test.request, test.inlineDNSLink, backend)
+			url, err := toSubdomainURL(test.gwHostname, test.path, test.request, test.inlineDNSLink, backend, Config{})
 			require.Equal(t, test.url, url)
 			require.Equal(t, test.err, err)
 		})
@@ -125,19 +125,24 @@ func TestIsHTTPSRequest(t *testing.T) {
 	httpProxiedRequest := httptest.NewRequest(http.MethodGet, "http://proxied-http-request-stub.example.com", nil)
 	httpProxiedRequest.Header.Set("X-Forwarded-Proto", "http")
 	oddballRequest := httptest.NewRequest(http.MethodGet, "foo://127.0.0.1:8080", nil)
+	ignoredProxiedRequest := httptest.NewRequest(http.MethodGet, "http://proxied-https-request-stub.example.com", nil)
+	ignoredProxiedRequest.Header.Set("X-Forwarded-Proto", "https")
 	for _, test := range []struct {
-		in  *http.Request
-		out bool
+		in   *http.Request
+		conf Config
+		out  bool
 	}{
-		{httpRequest, false},
-		{httpsRequest, true},
-		{httpsProxiedRequest, true},
-		{httpProxiedRequest, false},
-		{oddballRequest, false},
+		{httpRequest, Config{}, false},
+		{httpsRequest, Config{}, true},
+		{httpsProxiedRequest, Config{}, true},
+		{httpProxiedRequest, Config{}, false},
+		{oddballRequest, Config{}, false},
+		{ignoredProxiedRequest, Config{DisableForwardedHeaders: true}, false},
+		{httpsRequest, Config{DisableForwardedHeaders: true}, true},
 	} {
-		testName := fmt.Sprintf("%+v", test.in)
+		testName := fmt.Sprintf("%+v disable=%v", test.in, test.conf.DisableForwardedHeaders)
 		t.Run(testName, func(t *testing.T) {
-			out := isHTTPSRequest(test.in)
+			out := isHTTPSRequestWithConfig(test.conf, test.in)
 			require.Equal(t, test.out, out)
 		})
 	}
